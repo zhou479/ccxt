@@ -118,27 +118,6 @@ pub(super) async fn notification_status(State(state): State<Service>) -> Respons
     notification_response(StatusCode::OK, state.notifier.status())
 }
 
-pub(super) async fn notification_settings(
-    State(state): State<Service>,
-    headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
-) -> Response {
-    if !has_json(&headers) {
-        return notification_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid-event");
-    }
-    if body_too_large(&body) {
-        return notification_response(StatusCode::PAYLOAD_TOO_LARGE, "invalid-event");
-    }
-    let change = body.map(|Json(value)| value).unwrap_or_default();
-    let status = state.notifier.save(&change).await;
-    let code = match status {
-        "ready" | "paused" => StatusCode::OK,
-        "config-unavailable" => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::BAD_REQUEST,
-    };
-    notification_response(code, status)
-}
-
 pub(super) async fn notification_send(
     State(state): State<Service>,
     headers: HeaderMap,

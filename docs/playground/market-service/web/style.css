@@ -120,8 +120,20 @@ code, .num, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums
 .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 10px; white-space: nowrap; }
 .toggle { display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); font-size: 12px; cursor: pointer; }
 
-.token-panel { position: sticky; top: 52px; z-index: 19; padding: 10px 22px 0; }
-.token-panel-inner { max-width: 640px; margin-left: auto; display: grid; gap: 8px; }
+.mode-strip {
+  position: sticky; top: 52px; z-index: 19;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  padding: 7px 22px; border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(8px); font-size: 12px;
+}
+.mode-strip[hidden] { display: none; }
+.strip-label { color: var(--text-3); font: 600 11px var(--mono); letter-spacing: 0.06em; }
+.strip-group { display: inline-flex; align-items: center; gap: 6px; }
+.strip-group[hidden] { display: none; }
+.strip-note { max-width: 640px; }
+input.strip-input { width: 220px; height: 26px; font-size: 12px; }
+.seg button:disabled { opacity: 0.4; cursor: not-allowed; }
+#token-toggle.warn { border-color: var(--warning); color: var(--warning-text); }
 .banner {
   max-width: 1480px;
   margin: 12px auto 0;
@@ -249,23 +261,43 @@ tbody tr:last-child td { border-bottom: 0; }
   .nav { order: 3; width: 100%; height: 34px; overflow-x: auto; }
   .topbar-right { gap: 6px; }
   .toggle { display: none; }
-  .token-panel { top: 0; position: static; padding: 10px 14px 0; }
+  .mode-strip { position: static; padding: 8px 14px; }
+  input.strip-input { width: 100%; }
+  .strip-group { flex-wrap: wrap; }
   .page { padding: 16px 14px 28px; }
 }
 
-/* ─── 异动页：状态条、体检卡、币种详情 ─── */
+/* ─── 异动页：规则条、告警列表（一行一条，点开看体检和币种详情）─── */
 .stat-value.small { font-size: 16px; }
 .main-col { display: grid; gap: 14px; align-content: start; }
-.checkup-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 430px), 1fr)); gap: 12px; align-items: start; }
-.checkup { display: grid; gap: 6px; }
-.checkup.open { grid-column: 1 / -1; }
-.checkup p { margin: 0; }
-.checkup-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.checkup-symbol { font-size: 15px; }
-.checkup-change { font: 600 17px var(--mono); }
+.page-body { display: grid; gap: 14px; min-width: 0; }
+.rule-bar { display: grid; gap: 8px; }
+.rule-fields label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+/* 一行排开的短表单（交易保护规则、测试下单），窄屏自动换行。 */
+.inline-fields { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.inline-fields label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; color: var(--text-2); font-size: 12px; }
+.inline-fields select { height: 26px; padding: 0 6px; font-size: 12px; }
+input.mid { width: 110px; height: 26px; padding: 0 6px; font-family: var(--mono); font-size: 12px; }
+input.grow-input { flex: 1 1 200px; max-width: 360px; height: 26px; font-size: 12px; }
+.config-list { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); gap: 8px 14px; align-items: center; font-size: 12.5px; }
+@media (max-width: 600px) { .config-list { grid-template-columns: max-content minmax(0, 1fr); } .config-list > :nth-child(3n) { grid-column: 1 / -1; } }
+input.mini { width: 64px; height: 26px; padding: 0 6px; text-align: right; font-family: var(--mono); }
+input.mini:disabled { opacity: 0.45; }
+.alert-table tbody tr.alert-tr { cursor: pointer; }
+.alert-table tbody tr.alert-tr.open { background: var(--surface-2); }
+.alert-time { color: var(--text-3); font-size: 12px; }
+.alert-change { font-weight: 600; }
+.alert-score { display: inline-flex; gap: 4px; }
+.alert-toggle { border: 0; background: none; color: var(--text-3); font: inherit; cursor: pointer; padding: 0 4px; }
+.alert-toggle:focus-visible { outline: 2px solid var(--sky); border-radius: 4px; }
+td.tone-plus { color: var(--positive-text); }
+td.tone-minus { color: var(--danger-text); }
+.alert-detail > td { white-space: normal; padding: 10px 14px 14px; }
+/* 表格比屏幕宽、横向滚动时，展开的详情仍然贴着可见区域显示，不被裁掉。 */
+.alert-detail-inner { position: sticky; left: 14px; max-width: min(1400px, calc(100vw - 76px)); }
+.alert-detail p { margin: 0 0 6px; }
 .checkup-items { margin: 2px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--border-subtle); }
 .checkup-items li { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border-subtle); }
-.checkup-foot { display: grid; gap: 2px; }
 .detail { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(260px, 1fr); gap: 16px; padding-top: 10px; border-top: 1px dashed var(--border); }
 .detail-charts { display: grid; gap: 4px; align-content: start; }
 .detail-facts { display: grid; gap: 5px; align-content: start; }
@@ -310,6 +342,9 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 }
 
 /* 持仓页 */
+.position-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.position-symbol { font-size: 15px; }
+.position-change { font: 600 17px var(--mono); }
 .bar { height: 6px; margin: 6px 0 8px; border-radius: 3px; background: var(--surface-3); overflow: hidden; }
 .bar > i { display: block; height: 100%; width: 0; border-radius: 3px; background: var(--positive); }
 .bar > i.caution { background: var(--warning); }

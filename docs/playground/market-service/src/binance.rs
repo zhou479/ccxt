@@ -71,11 +71,9 @@ pub enum Endpoint {
     PositionRatio,
     Constituents,
     Ticker,
-    BookTicker,
     Depth,
     FundingHistory,
     PremiumIndex,
-    MarkKlines,
     OpenInterestHistory,
     FundingInfo,
 }
@@ -170,11 +168,9 @@ impl Binance {
                 }
                 Endpoint::Constituents => rest.fapi_public_get_constituents(&args).await,
                 Endpoint::Ticker => rest.fapi_public_get_ticker24hr(&args).await,
-                Endpoint::BookTicker => rest.fapi_public_get_ticker_book_ticker(&args).await,
                 Endpoint::Depth => rest.fapi_public_get_depth(&args).await,
                 Endpoint::FundingHistory => rest.fapi_public_get_funding_rate(&args).await,
                 Endpoint::PremiumIndex => rest.fapi_public_get_premium_index(&args).await,
-                Endpoint::MarkKlines => rest.fapi_public_get_mark_price_klines(&args).await,
                 Endpoint::OpenInterestHistory => rest.fapi_data_get_open_interest_hist(&args).await,
                 Endpoint::FundingInfo => rest.fapi_public_get_funding_info(&args).await,
             }
@@ -261,26 +257,6 @@ impl Binance {
             .contracts
             .into_iter()
             .find(|contract| contract.id == symbol))
-    }
-
-    pub async fn day_open(
-        &self,
-        symbol: &str,
-        start: i64,
-        end: i64,
-    ) -> Result<Option<f64>, UpstreamError> {
-        let rows: Vec<Vec<Value>> = self.get(Endpoint::Klines, json!({
-            "symbol": symbol, "interval": "1h", "startTime": start, "endTime": end, "limit": 24,
-        })).await?;
-        Ok(rows
-            .iter()
-            .find(|row| {
-                row.first()
-                    .and_then(Value::as_i64)
-                    .is_some_and(|time| (start..=end).contains(&time))
-            })
-            .and_then(|row| number(row.get(1)?))
-            .filter(|open| *open > 0.0))
     }
 
     pub async fn turnover(&self, contract: &Contract, start: i64, end: i64) -> Option<f64> {

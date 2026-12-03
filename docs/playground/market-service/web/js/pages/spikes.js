@@ -1,11 +1,12 @@
-// 「异动」页签（发现）：监控状态和今天的数字 → 最近告警的体检卡（可筛选，点开就地看币种详情）
+// 「异动」页签（发现）：规则条（启停、钉钉、参数）→ 今天的数字 → 最近告警列表（一行一条，点开看体检和币种详情）
 // → 实时雷达（折叠，展开才加载）→ 全部异动记录（可隐藏）。所有判断都由后端算好，这里只排版。
 
-import { delegate, latest } from "../core.js";
+import { $, delegate, latest } from "../core.js";
 import { candleChart, lineChart, liquidationBars } from "../charts.js";
 import { ago, amount, emptyState, fixed, html, percent, sectionHead, when } from "../util.js";
+import { mountRule, ruleSkeleton, updateRule } from "./spike-rule.js";
 
-const PAGE = 6;
+const PAGE = 20;
 const BEIJING_MS = 8 * 3600_000;
 const DAY_MS = 86_400_000;
 const TONES = { plus: ["加分", "up"], minus: ["减分", "down"], neutral: ["中性", ""], missing: ["缺数据", "missing"] };
@@ -13,7 +14,6 @@ const SPIKE_STATUS = {
   pending: "排队核验", alerted: "已告警", upgraded: "已升级", "below-threshold": "成交额没达标",
   unavailable: "成交额查不到", skipped: "队列满了没核验", interrupted: "核验中断",
 };
-const WORKER = { connected: "运行中 · 行情已连接", connecting: "运行中 · 正在连接行情", idle: "空闲", offline: "监控进程离线" };
 
 const state = {
   data: null, error: "", direction: "all", plusOnly: false, shown: PAGE, expanded: null,
@@ -29,25 +29,6 @@ function checkupOf(record, now) {
   if (context === "request-failed" || context === "queue-skipped") return { kind: "failed" };
   if (context && typeof context === "object") return { kind: "none" };
   return now - record.confirmedAt < 60_000 ? { kind: "pending" } : { kind: "none" };
-}
-
-function ruleText(rule) {
-  const sides = [rule.up !== null ? `涨 ${rule.up}%` : null, rule.down !== null ? `跌 ${Math.abs(rule.down)}%` : null].filter(Boolean);
-  return `${rule.seconds} 秒内${sides.join(" / ")} · 成交额 ≥ ${rule.turnoverMultiple} 倍`;
-}
-
-function statusView(data) {
-  const rule = data?.configured ? data.rule : null;
-  const running = rule?.enabled === true;
-  return html`<div class="card status-card">
-    <div class="controls">
-      <span class="chip ${running ? (data.worker === "offline" ? "bad" : "") : "stale"}">${running ? (WORKER[data.worker] ?? data.worker) : "异动监控已停止"}</span>
-      <span class="muted">${rule ? `规则：${ruleText(rule)}` : "还没有保存过规则"}</span>
-      <span class="muted">钉钉通知 ${rule?.notify ? "开" : "关"}</span>
-      <span class="grow"></span>
-      <button type="button" class="btn ghost small" data-action="strategy">启停与规则设置</button>
-    </div>
-  </div>`;
 }
 
 function statsView(data, now) {
@@ -111,32 +92,58 @@ function detailView(entry) {
   </div>`;
 }
 
-function cardView(record, now) {
+const COLUMNS = 11;
+
+function scoreView(result) {
+  if (result.kind === "ready") {
+    return html`<span class="alert-score"><span class="tag up">${result.checkup.plus} 加</span><span class="tag down">${result.checkup.minus} 减</span></span>`;
+  }
+  const text = { pending: "体检中", failed: "没完成", none: "无体检" }[result.kind];
+  return html`<span class="tag missing">${text}</span>`;
+}
+
+/** 一格体检数字：按这一项的结论上色（绿 = 加分，红 = 减分），悬停看分析。 */
+function factCell(checkup, key, text) {
+  const item = checkup?.items?.find((entry) => entry.key === key);
+  const tone = item?.tone === "plus" ? "tone-plus" : item?.tone === "minus" ? "tone-minus" : "";
+  return html`<td class="num ${tone}" title="${item ? `${item.label}：${item.text}` : ""}">${checkup ? text : "—"}</td>`;
+}
+
+function rowView(record, now) {
   const { event } = record;
   const up = event.change > 0;
   const result = checkupOf(record, now);
+  const checkup = result.kind === "ready" ? result.checkup : null;
+  const facts = checkup?.facts ?? {};
   const open = state.expanded === record.id;
-  return html`<article class="card checkup${open ? " open" : ""}">
-    <header class="checkup-head">
-      <div><strong class="checkup-symbol">${event.symbol}</strong>
-        <span class="muted"> ${when(event.time)} · ${event.seconds} 秒内 · ${event.level} 级</span></div>
-      <span class="checkup-change ${up ? "up" : "down"}">${percent(event.change)}</span>
-    </header>
-    <p class="muted num">${fixed(event.previous, 8)} → ${fixed(event.price, 8)} USDT · 成交额是平时的 ${fixed(event.volume?.multiple, 1)} 倍</p>
-    ${result.kind === "ready" ? html`
-      <ul class="checkup-items">${result.checkup.items.map((item) => {
-        const [label, tone] = TONES[item.tone] ?? TONES.missing;
-        return html`<li><span class="muted">${item.label}</span><span>${item.text}</span><span class="tag ${tone}">${label}</span></li>`;
-      })}</ul>
-      <footer class="checkup-foot"><strong>${result.checkup.plus} 项加分 · ${result.checkup.minus} 项减分</strong>
-        <span class="muted">经验判断，还没用历史数据检验，不构成下单建议</span></footer>`
-      : html`<p class="muted">${result.kind === "pending" ? "正在体检，通常 10 秒内完成…"
-        : result.kind === "failed" ? "这条告警的体检没有完成（请求失败或告警太多排不上）。"
-        : "这条告警发生在体检功能上线之前，没有体检数据。"}</p>`}
-    <div class="controls"><button type="button" class="btn small" data-action="expand" data-id="${record.id}" data-symbol="${event.symbol}" aria-expanded="${open}">
-      ${open ? "收起详情" : "展开详情：走势、持仓量、盘口、基本面"}</button></div>
-    ${open ? detailView(state.details.get(event.symbol)) : ""}
-  </article>`;
+  const liquidations = (facts.longLiquidations ?? 0) + (facts.shortLiquidations ?? 0);
+  return html`<tr class="alert-tr${open ? " open" : ""}" data-action="expand" data-id="${record.id}" data-symbol="${event.symbol}">
+      <td class="num alert-time">${when(event.time)}</td>
+      <td><strong>${event.symbol}</strong></td>
+      <td class="num"><span class="alert-change ${up ? "up" : "down"}">${percent(event.change)}</span> <span class="muted">${event.seconds}s·${event.level}级</span></td>
+      <td class="num">${fixed(event.volume?.multiple, 1)} 倍</td>
+      ${factCell(checkup, "openInterest", percent(facts.openInterestChange))}
+      ${factCell(checkup, "liquidation", liquidations > 0 ? amount(liquidations) : "无")}
+      ${factCell(checkup, "funding", percent(facts.fundingRate, 4))}
+      ${factCell(checkup, "market", percent(facts.btcChange))}
+      ${factCell(checkup, "liquidity", amount(facts.turnover24h))}
+      <td>${scoreView(result)}</td>
+      <td><button type="button" class="alert-toggle" aria-expanded="${open}" aria-label="${open ? "收起" : "展开"} ${event.symbol} 的体检和详情">${open ? "▾" : "▸"}</button></td>
+    </tr>
+    ${open ? html`<tr class="detail-row alert-detail"><td colspan="${COLUMNS}"><div class="alert-detail-inner">
+      <p class="muted num">${fixed(event.previous, 8)} → ${fixed(event.price, 8)} USDT · ${event.seconds} 秒内 · ${event.level} 级 ·
+        窗口成交额 ${amount(facts.windowTurnover)}，是平时的 ${fixed(event.volume?.multiple, 1)} 倍</p>
+      ${checkup ? html`
+        <ul class="checkup-items">${checkup.items.map((item) => {
+          const [label, tone] = TONES[item.tone] ?? TONES.missing;
+          return html`<li><span class="muted">${item.label}</span><span>${item.text}</span><span class="tag ${tone}">${label}</span></li>`;
+        })}</ul>
+        <p class="muted">${checkup.plus} 项加分 · ${checkup.minus} 项减分。经验判断，还没用历史数据检验，不构成下单建议。</p>`
+        : html`<p class="muted">${result.kind === "pending" ? "正在体检，通常 10 秒内完成…"
+          : result.kind === "failed" ? "这条告警的体检没有完成（请求失败或告警太多排不上）。"
+          : "这条告警发生在体检功能上线之前，没有体检数据。"}</p>`}
+      ${detailView(state.details.get(event.symbol))}
+    </div></td></tr>` : ""}`;
 }
 
 function cardsView(data, now) {
@@ -157,9 +164,15 @@ function cardsView(data, now) {
       <span class="grow"></span>
       <span class="muted">共 ${records.length} 条（最近 100 条告警）</span>
     </div>
-    ${records.length ? html`<div class="checkup-grid">${records.slice(0, state.shown).map((record) => cardView(record, now))}</div>`
+    ${records.length ? html`<div class="table-wrap alert-table"><table>
+      <thead><tr><th>时间</th><th>交易对</th><th class="num">涨跌</th><th class="num" title="窗口成交额是平时的几倍">成交额</th>
+        <th class="num" title="告警前 15 分钟持仓金额变化">持仓 15 分</th><th class="num" title="告警前 5 分钟爆仓金额（多 + 空）">爆仓 5 分</th>
+        <th class="num">资金费率</th><th class="num" title="BTC 告警前约 5 分钟涨跌">BTC 同期</th><th class="num">24h 成交额</th>
+        <th title="数字绿色 = 这一项加分，红色 = 减分">体检</th><th></th></tr></thead>
+      <tbody>${records.slice(0, state.shown).map((record) => rowView(record, now))}</tbody>
+    </table></div>`
       : emptyState(data?.records?.length ? "没有符合筛选条件的告警" : "还没有告警",
-        data?.records?.length ? "换个筛选条件看看。" : "异动监控运行后，价格和成交额都达标的异动会出现在这里，每条附一份体检。没有在运行的话，去「策略」页启用。")}
+        data?.records?.length ? "换个筛选条件看看。" : "异动监控运行后，价格和成交额都达标的异动会出现在这里，每条附一份体检。没有在运行的话，点上面的「启用监控」。")}
     ${records.length > state.shown ? html`<div class="controls"><button type="button" class="btn" data-action="more">再显示 ${Math.min(PAGE, records.length - state.shown)} 条</button></div>` : ""}`;
 }
 
@@ -214,12 +227,15 @@ function recordsView(data) {
   </details>`;
 }
 
+const skeleton = () => html`
+  ${sectionHead({ eyebrow: "discover · 发现", title: "异动", description: "监控到异动后看体检：这个币的成交量、持仓量、爆仓、资金费率、大盘和流动性各算加分还是减分。点开一条看体检、走势和盘口。" })}
+  ${ruleSkeleton()}
+  <div id="spikes-body" class="page-body"></div>`;
+
 function view() {
   const now = Date.now();
   return html`
-    ${sectionHead({ eyebrow: "discover · 发现", title: "异动", description: "监控到异动后看体检：这个币的成交量、持仓量、爆仓、资金费率、大盘和流动性各算加分还是减分。点开卡片看走势和盘口。" })}
     ${state.error ? html`<div class="notice error">${state.error}</div>` : ""}
-    ${statusView(state.data)}
     ${statsView(state.data, now)}
     ${cardsView(state.data, now)}
     <details class="card fold" data-fold="radar" ${state.radarOpen ? "open" : ""}>
@@ -256,10 +272,11 @@ async function loadRadar(root, ctx) {
 }
 
 function render(root, ctx) {
+  // 规则条只画一次（不冲掉正在输入的参数），这里只重画下面的部分。
   // 重画会重建 <details>，先记住「全部异动记录」有没有展开。
   const records = root.querySelector('details[data-fold="records"]');
   const recordsOpen = records?.open ?? false;
-  ctx.setHtmlIfChanged(root, view());
+  ctx.setHtmlIfChanged($("spikes-body"), view());
   const fresh = root.querySelector('details[data-fold="records"]');
   if (fresh && recordsOpen) fresh.open = true;
 }
@@ -268,11 +285,12 @@ export default {
   id: "spikes",
   refreshMs: 10_000,
   mount(root, ctx) {
+    ctx.setHtmlIfChanged(root, skeleton());
+    mountRule(ctx, (data) => { state.data = data; render(root, ctx); });
     render(root, ctx);
     delegate(root, "click", "[data-action]", (event, target) => {
       const action = target.dataset.action;
-      if (action === "strategy") ctx.showPage("strategy");
-      else if (action === "direction") { state.direction = target.dataset.value; state.shown = PAGE; render(root, ctx); }
+      if (action === "direction") { state.direction = target.dataset.value; state.shown = PAGE; render(root, ctx); }
       else if (action === "more") { state.shown += PAGE; render(root, ctx); }
       else if (action === "expand") {
         const id = target.dataset.id;
@@ -298,14 +316,17 @@ export default {
   },
   async refresh(root, ctx) {
     const ticket = latest("spikes");
-    try {
-      const data = await ctx.getJson("/api/markets/background-monitor");
-      if (!ticket.current()) return;
-      state.data = data;
+    const [monitor, dingTalk] = await Promise.allSettled([
+      ctx.getJson("/api/markets/background-monitor"), ctx.getJson("/api/strategy-notifications"),
+    ]);
+    if (!ticket.current()) return;
+    if (monitor.status === "fulfilled") {
+      state.data = monitor.value;
       state.error = "";
-    } catch (error) {
-      if (ticket.current()) state.error = error instanceof Error ? error.message : "读取失败";
+    } else {
+      state.error = monitor.reason instanceof Error ? monitor.reason.message : "读取失败";
     }
+    updateRule(ctx, monitor.status === "fulfilled" ? monitor.value : null, dingTalk.status === "fulfilled" ? dingTalk.value.status : null);
     render(root, ctx);
     if (state.radarOpen) void loadRadar(root, ctx);
     const expanded = state.data?.records?.find((record) => record.id === state.expanded);

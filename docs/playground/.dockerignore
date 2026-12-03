@@ -3,8 +3,8 @@ node_modules
 .next
 .next-dev
 runtime
-market-service/target
-market-service/bin
+# 量化工作台（Rust 服务）只在本机跑，镜像里只有代码运行器
+market-service
 
 # secrets must never be baked into the image — passed at runtime via env
 .env.local

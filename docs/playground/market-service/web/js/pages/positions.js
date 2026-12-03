@@ -28,8 +28,8 @@ function accountView() {
   const overview = state.overview;
   const status = state.status;
   if (status && !status.enabled) {
-    return html`<div class="notice warn">还没登录币安账号${status.problem ? `（${status.problem}）` : ""}。到「设置」页登录模拟盘或实盘后，这里会显示账户和持仓。
-      <button type="button" class="btn small ghost" data-action="settings">去设置</button></div>`;
+    return html`<div class="notice warn">还没开启下单${status.problem ? `（${status.problem}）` : ""}。在顶栏「模式」选择模拟盘或实盘后，这里会显示账户和持仓。
+      密钥在 .env 里配置，检查结果见 <a href="#settings">「设置」页签</a>。</div>`;
   }
   const account = overview?.account;
   const pnl = overview?.pnl;
@@ -49,7 +49,7 @@ function accountView() {
     <div class="card">
       <div class="kv"><span>今日亏损额度</span><strong>${fixed(loss, 2)} / ${fixed(limit, 2)} USDT</strong></div>
       <div class="bar"><i class="${ratio >= 1 ? "danger" : ratio >= 0.6 ? "caution" : "healthy"}" data-width="${Math.round(ratio * 100)}"></i></div>
-      <p class="muted">今天（北京时间）已实现亏损达到上限就暂停开新仓，明天 0 点自动恢复。上限在「策略」页的交易保护规则里改。</p>
+      <p class="muted">今天（北京时间）已实现亏损达到上限就暂停开新仓，明天 0 点自动恢复。上限在「设置」页的交易保护规则里改。</p>
     </div>`;
 }
 
@@ -127,10 +127,10 @@ function positionsView() {
   return html`<div class="position-grid">${positions.map((position) => {
     const left = position.deadline ? Math.max(0, Math.round((position.deadline - Date.now()) / 60_000)) : null;
     return html`<article class="card position">
-      <header class="checkup-head"><div><strong class="checkup-symbol">${position.symbol}</strong>
+      <header class="position-head"><div><strong class="position-symbol">${position.symbol}</strong>
         <span class="tag ${position.side === "long" ? "up" : "down"}">${position.side === "long" ? "做多" : "做空"}</span>
         <span class="tag">${position.strategy ?? "手动下单"}</span></div>
-        <span class="checkup-change ${signClass(position.unrealized)}">${signed(position.unrealized, 2)}</span></header>
+        <span class="position-change ${signClass(position.unrealized)}">${signed(position.unrealized, 2)}</span></header>
       <div class="kv"><span>数量 / 金额</span><strong>${fixed(position.amount, 6)} / ${amount(position.notional)}</strong></div>
       <div class="kv"><span>开仓价 / 标记价</span><strong>${fixed(position.entryPrice, 8)} / ${fixed(position.markPrice, 8)}</strong></div>
       <div class="kv"><span>止损 / 止盈</span><strong>${fixed(position.stopLoss, 8)} / ${fixed(position.takeProfit, 8)}</strong></div>
@@ -311,8 +311,7 @@ async function handleClick(root, ctx, target) {
     state.message = result.ok ? `已处理 ${ids.length} 条。` : result.error;
     if (result.ok) state.selected.clear();
     await refreshData(root, ctx);
-  } else if (action === "settings") ctx.showPage("settings");
-  else if (action === "range") { state.range = target.dataset.value; render(root, ctx); }
+  } else if (action === "range") { state.range = target.dataset.value; render(root, ctx); }
   else if (action === "expand") { state.expanded = state.expanded === target.dataset.id ? null : target.dataset.id; render(root, ctx); }
   else if (action === "unlock") { state.locked = false; state.message = ""; render(root, ctx); }
   else if (action === "resume") {

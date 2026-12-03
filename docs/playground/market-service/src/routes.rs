@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::{rejection::JsonRejection, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -11,12 +10,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 
-use crate::binance::{number, Binance, Endpoint, VOLUME_DELAY_MS};
-use crate::markets::{Exchange, Kind, MarketError, Markets};
+use crate::binance::Binance;
+use crate::markets::{Kind, MarketError, Markets};
 use crate::notifications::{format_event, Notifier};
 use crate::now_ms;
 use crate::store::Store;
-use crate::strategy::{Rule, MAX_WINDOW_SECONDS, MIN_WINDOW_SECONDS};
+use crate::strategy::Rule;
 use crate::trading::Trader;
 
 mod market;
@@ -30,7 +29,6 @@ use orders::*;
 use research::*;
 
 const DAY_MS: i64 = 86_400_000;
-const BEIJING_OFFSET_MS: i64 = 28_800_000;
 
 #[derive(Clone)]
 pub(crate) struct Service {
@@ -38,7 +36,6 @@ pub(crate) struct Service {
     markets: Arc<Markets>,
     store: Option<Arc<Store>>,
     notifier: Arc<Notifier>,
-    liquidation: Arc<crate::liquidation::Loader>,
     research: Arc<crate::coins::Research>,
     holders: Arc<crate::holders::Holders>,
     trader: Option<Arc<Trader>>,
@@ -66,10 +63,6 @@ pub fn router(
 ) -> crate::store::Result<Router> {
     let markets = Arc::new(Markets::new(Arc::clone(&binance))?);
     let research = Arc::new(crate::coins::Research::new(Arc::clone(&markets))?);
-    let liquidation = Arc::new(crate::liquidation::Loader::new(
-        Arc::clone(&markets),
-        Arc::clone(&research),
-    )?);
     let holders = Arc::new(crate::holders::Holders::new(
         Arc::clone(&markets),
         Arc::clone(&research),
@@ -82,12 +75,10 @@ pub fn router(
         .route("/api/markets/background-monitor/preview", post(monitor_preview))
         .route(
             "/api/strategy-notifications",
-            get(notification_status)
-                .put(notification_settings)
-                .post(notification_send),
+            get(notification_status).post(notification_send),
         )
         .route("/api/trading", get(trading_status).delete(trading_delete))
-        .route("/api/trading/account", axum::routing::put(trading_account))
+        .route("/api/trading/mode", axum::routing::put(trading_mode))
         .route("/api/trading/test-order", post(trading_test_order))
         .route("/api/trading/preview", post(trading_preview))
         .route("/api/trading/limits", axum::routing::put(trading_limits))
@@ -98,7 +89,6 @@ pub fn router(
         .route("/api/trading/overview", get(trading_overview))
         .route("/api/trading/close-all", post(trading_close_all))
         .route("/api/trading/resume", post(trading_resume))
-        .route("/api/signals", get(signal_samples))
         .route("/api/signals/scan", post(signal_scan))
         .route("/api/dataset", get(dataset_status))
         .route("/api/dataset/prepare", post(dataset_prepare))
@@ -114,17 +104,7 @@ pub fn router(
         .route("/assets/{*path}", get(crate::web::asset))
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .route("/healthz", get(healthz))
-        .route("/api/markets/contracts", get(contracts))
-        .route("/api/markets/contract-market-caps", get(contract_caps))
-        .route("/api/markets/fundamentals", get(fundamentals))
         .route("/api/markets/holders", get(holders_route))
-        .route("/api/markets/alert-context", get(alert_context))
-        .route("/api/markets/directory", get(directory))
-        .route("/api/markets/ticker", get(ticker))
-        .route("/api/markets/order-book", get(order_book))
-        .route("/api/markets/funding-rates", get(funding_rates))
-        .route("/api/markets/volume", get(volume))
-        .route("/api/markets/liquidations", get(liquidations))
         .route("/api/markets/coin", get(coin_detail))
         .merge(local)
         .with_state(Service {
@@ -132,7 +112,6 @@ pub fn router(
             markets,
             store,
             notifier,
-            liquidation,
             research,
             holders,
             trader,
@@ -320,7 +299,7 @@ mod tests {
         let app = router(
             Arc::new(Binance::new()),
             None,
-            Arc::new(Notifier::new(false).unwrap()),
+            Arc::new(Notifier::new().unwrap()),
             None,
             None,
             None,
@@ -348,19 +327,24 @@ mod tests {
         };
         for (path, method) in [
             (notification, Method::GET),
-            (notification, Method::PUT),
             (notification, Method::POST),
             (monitor, Method::GET),
             (monitor, Method::PUT),
             (monitor, Method::DELETE),
             ("/api/trading", Method::GET),
             ("/api/trading", Method::DELETE),
-            ("/api/trading/account", Method::PUT),
+            ("/api/trading/mode", Method::PUT),
             ("/api/trading/test-order", Method::POST),
             ("/api/trading/preview", Method::POST),
             ("/api/trading/limits", Method::PUT),
             ("/api/markets/background-monitor/preview", Method::POST),
-            ("/api/signals", Method::GET),
+            ("/api/review/signals", Method::GET),
+            ("/api/review/checkups", Method::GET),
+            ("/api/review/costs", Method::GET),
+            ("/api/monitor/radar", Method::GET),
+            ("/api/trading/records", Method::GET),
+            ("/api/trading/close/preview", Method::POST),
+            ("/api/trading/close-all/preview", Method::GET),
             ("/api/signals/scan", Method::POST),
             ("/api/dataset", Method::GET),
             ("/api/dataset/prepare", Method::POST),

@@ -11,7 +11,7 @@
 #   - the `playground` app is on an INTERNAL network only → it has NO direct route
 #     to the internet or to the host's other services.
 #   - all outbound HTTP(S) is forced through `egress-proxy` (squid), which permits
-#     CCXT exchange API domains and the HTTPS liquidation sources (see proxy/). Even if user
+#     CCXT exchange API domains (see proxy/). Even if user
 #     code ignores the proxy env and opens a raw socket, there is no route out.
 # The OpenRouter key is injected as env (never baked into the image).
 
@@ -19,8 +19,6 @@ services:
   playground:
     build:
       context: .
-      additional_contexts:
-        rust_sdk: ../../rust
       args:
         NEXT_BASE_PATH: ${NEXT_BASE_PATH:-}
         PLAYGROUND_DISABLED: ${PLAYGROUND_DISABLED:-}

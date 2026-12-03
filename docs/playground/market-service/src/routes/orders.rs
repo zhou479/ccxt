@@ -43,26 +43,26 @@ pub(super) async fn trading_delete(
     }
 }
 
-pub(super) async fn trading_account(
+pub(super) async fn trading_mode(
     State(state): State<Service>,
     headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let Some(trader) = state.trader else {
-        return no_store(error(StatusCode::FORBIDDEN, "币安账号仅可在本机设置。"));
+        return no_store(error(StatusCode::FORBIDDEN, "下单模式仅可在本机切换。"));
     };
     if !has_json(&headers) {
-        return no_store(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "需要 JSON 格式的账号设置。"));
+        return no_store(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "需要 JSON 格式的模式设置。"));
     }
     if body_too_large(&body) {
         return no_store(error(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大。"));
     }
     let Some(change) = body.ok()
-        .and_then(|Json(value)| serde_json::from_value::<crate::trading::AccountChange>(value).ok())
+        .and_then(|Json(value)| serde_json::from_value::<crate::trading::ModeChange>(value).ok())
     else {
-        return no_store(error(StatusCode::BAD_REQUEST, "币安账号设置格式无效。"));
+        return no_store(error(StatusCode::BAD_REQUEST, "请选择关闭、模拟盘或实盘。"));
     };
-    match trader.change_account(change).await {
+    match trader.change_mode(change).await {
         Ok(()) => no_store(Json(trader.status().await).into_response()),
         Err(message) => trade_error(StatusCode::UNPROCESSABLE_ENTITY, &message),
     }

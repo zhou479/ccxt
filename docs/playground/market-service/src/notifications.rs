@@ -1,27 +1,19 @@
+//! 钉钉推送。机器人的 Webhook 和加签密钥只从 .env（环境变量）读：DINGTALK_WEBHOOK_URL、DINGTALK_WEBHOOK_SECRET，
+//! 页面上不填、不保存；改了要重启服务。哪些告警推送由异动规则的「钉钉通知」开关决定。
+
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use chrono::{DateTime, FixedOffset};
 use hmac::{Hmac, Mac};
 use reqwest::{Client, Url};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use tokio::sync::Mutex;
 
 use crate::now_ms;
 use crate::strategy::MARKET_SPIKE_NAME;
-
-#[derive(Default, Deserialize, Serialize)]
-struct Config {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    webhook: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    secret: Option<String>,
-    enabled: Option<bool>,
-}
 
 pub struct Message {
     title: String,
@@ -75,104 +67,31 @@ struct Recent {
 
 pub struct Notifier {
     client: Client,
-    local: bool,
-    path: PathBuf,
-    write: Mutex<()>,
     recent: Mutex<Recent>,
 }
 
 impl Notifier {
-    pub fn new(local: bool) -> Result<Self, reqwest::Error> {
+    pub fn new() -> Result<Self, reqwest::Error> {
         let client = Client::builder()
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             client,
-            local,
-            path: PathBuf::from(".cache/strategy-notifications/dingtalk.json"),
-            write: Mutex::new(()),
             recent: Mutex::new(Recent::default()),
         })
     }
 
-    fn read(&self) -> crate::store::Result<Config> {
-        let mut config = if self.local {
-            self.read_saved()?
-        } else {
-            Config::default()
-        };
-        if config.webhook.is_none() {
-            config.webhook = std::env::var("DINGTALK_WEBHOOK_URL").ok();
-            config.secret = std::env::var("DINGTALK_WEBHOOK_SECRET").ok();
-        }
-        Ok(config)
-    }
-
-    fn read_saved(&self) -> crate::store::Result<Config> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => {
-                let config: Config = serde_json::from_slice(&bytes)?;
-                if config.enabled.is_none() {
-                    return Err("invalid saved notification settings".into());
-                }
-                Ok(config)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(error) => Err(error.into()),
-        }
-    }
-
+    /// 推送目标：没配置返回 `unconfigured`，格式不对返回 `invalid`。
     fn target(&self) -> Result<(Url, Option<String>), &'static str> {
-        let config = self.read().map_err(|_| "config-unavailable")?;
-        let url = webhook(config.webhook.as_deref())?;
-        if config.enabled == Some(false) {
-            return Err("paused");
-        }
-        Ok((url, config.secret))
+        let env = |key: &str| std::env::var(key).ok().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty());
+        let url = webhook(env("DINGTALK_WEBHOOK_URL").as_deref())?;
+        Ok((url, env("DINGTALK_WEBHOOK_SECRET")))
     }
 
+    /// `ready`、`unconfigured` 或 `invalid`。
     pub fn status(&self) -> &'static str {
         self.target().err().unwrap_or("ready")
-    }
-
-    pub async fn save(&self, change: &Value) -> &'static str {
-        let _write = self.write.lock().await;
-        let config = if let Some((url, secret)) = change["webhook"]
-            .as_str()
-            .zip(change["secret"].as_str())
-            .filter(|(url, secret)| {
-                url.encode_utf16().count() <= 2_048 && secret.encode_utf16().count() <= 256
-            }) {
-            Config {
-                webhook: Some(url.trim().to_owned()),
-                secret: Some(secret.trim().to_owned()),
-                enabled: Some(true),
-            }
-        } else if let Some(enabled) = change["enabled"]
-            .as_bool()
-            .filter(|_| change.get("webhook").is_none())
-        {
-            let Ok(mut config) = self.read_saved() else {
-                return "config-unavailable";
-            };
-            config.enabled = Some(enabled);
-            config
-        } else {
-            return "invalid";
-        };
-        let env_webhook = std::env::var("DINGTALK_WEBHOOK_URL").ok();
-        if let Err(reason) = webhook(config.webhook.as_deref().or(env_webhook.as_deref())) {
-            return reason;
-        }
-        if crate::store::write_private_json(&self.path, &config).is_err() {
-            return "config-unavailable";
-        }
-        if config.enabled == Some(false) {
-            "paused"
-        } else {
-            "ready"
-        }
     }
 
     pub async fn send(&self, message: Message) -> &'static str {

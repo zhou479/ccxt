@@ -1,5 +1,5 @@
 # Egress allowlist proxy. The allowlist is generated FROM CCXT's own exchange
-# URLs at build time. Squid also permits HTTPS to the liquidation reference hosts.
+# URLs at build time.
 
 # Stage 1 — derive the allowlist from CCXT.
 FROM node:24-trixie-slim AS allowlist

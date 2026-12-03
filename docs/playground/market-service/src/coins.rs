@@ -8,38 +8,23 @@ use tokio::sync::Mutex;
 
 use crate::binance::{number, Endpoint};
 use crate::markets::{
-    bundle_candidate, bundled_coin, Cache, Exchange, Instrument, Kind, MarketError, Markets,
+    bundle_candidate, bundled_coin, Cache, Instrument, Kind, MarketError, Markets,
     Snapshot,
 };
 use crate::now_ms;
 use crate::tokenomics::{date, Unlocks};
 
 const MINUTE: i64 = 60_000;
-const REFRESH: i64 = 5 * MINUTE;
 const RETRY: i64 = 30_000;
-const RECENT: i64 = 20 * MINUTE;
-const FALLBACK_LIMIT: usize = 8;
 const COINGECKO: &str = "https://api.coingecko.com/api/v3";
 const CMC: &str = "https://api.coinmarketcap.com/data-api/v3";
-const CMC_QUOTES: &str = "https://pro-api.coinmarketcap.com/public-api/v2";
-const BINANCE_WEBSITE: &str = "https://www.binance.com";
 
-type Recent = HashMap<String, (f64, i64)>;
 type CoinIds = HashMap<String, String>;
 type SpotIds = HashMap<String, Vec<String>>;
-
-#[derive(Default)]
-struct Caps {
-    cached: Option<Snapshot<Option<Value>>>,
-    coin: Recent,
-    contract: Recent,
-    attempts: HashMap<String, i64>,
-}
 
 pub struct Research {
     markets: Arc<Markets>,
     client: Client,
-    caps: Mutex<Caps>,
     ids: Mutex<Option<Snapshot<Result<CoinIds, MarketError>>>>,
     spot_ids: Mutex<Option<Snapshot<SpotIds>>>,
     verified_spot: Mutex<HashMap<String, Snapshot<Option<String>>>>,
@@ -61,7 +46,6 @@ impl Research {
         if let Some(saved) = cache.as_ref().filter(|saved| saved.until > now_ms()) {
             return Ok(saved.value.clone());
         }
-        let now = now_ms();
         let verified = verified_identity(pair);
         let identity = self.identity(pair).await;
         let identity_error = identity.is_err();
@@ -113,12 +97,6 @@ impl Research {
                 "CoinMarketCap"=>format!("https://coinmarketcap.com/currencies/{}/",self.slug(row_id)),
                 _=>format!("https://www.coingecko.com/en/coins/{row_id}"),
             };
-            if let Some(cap)=cap {
-                if let Ok(mut state)=self.caps.try_lock() {
-                    state.contract.insert(pair.id.clone(),(cap,now));
-                    if source!="币安持仓数据估算"{state.coin.insert(row_id.into(),(cap,now));}
-                }
-            }
             json!({"price":price,"circulatingMarketCap":cap,"totalMarketCap":total,"supplyLimit":supply,"maxSupply":max,
                 "updatedAt":row["updated_at"].as_i64().or_else(||date(&row["last_updated"])),"sourceUrl":url,"sourceName":source})
         });
@@ -243,41 +221,6 @@ impl Research {
             .await
             .map_err(|_| MarketError::Unavailable)
     }
-    pub async fn daily_market_caps(
-        &self,
-        pair: &Instrument,
-        days: i64,
-    ) -> Result<Vec<(i64, f64)>, MarketError> {
-        let listed = self.listed_identity(pair).await;
-        let id = match listed {
-            Ok(Some(id)) => Some(id),
-            Ok(None) => self.spot_identity(&pair.coin).await?,
-            Err(error) => self
-                .spot_identity(&pair.coin)
-                .await?
-                .ok_or(error)
-                .map(Some)?,
-        };
-        let Some(id) = id.filter(|id| valid_slug(id)) else {
-            return Ok(Vec::new());
-        };
-        let response = self
-            .gecko(
-                &format!("coins/{id}/market_chart"),
-                &[
-                    ("vs_currency", "usd"),
-                    ("days", &days.to_string()),
-                    ("interval", "daily"),
-                ],
-            )
-            .await?;
-        Ok(response["market_caps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| Some((row[0].as_i64()?, positive(&row[1])?)))
-            .collect())
-    }
 
     pub fn new(markets: Arc<Markets>) -> crate::store::Result<Self> {
         let client = Client::builder()
@@ -289,7 +232,6 @@ impl Research {
         Ok(Self {
             markets,
             client,
-            caps: Mutex::new(Caps::default()),
             ids: Mutex::new(None),
             spot_ids: Mutex::new(None),
             verified_spot: Mutex::new(HashMap::new()),
@@ -298,206 +240,6 @@ impl Research {
             unlocks,
             overview_cache: Cache::new(),
         })
-    }
-
-    pub async fn contract_caps(&self) -> Result<Value, MarketError> {
-        let mut state = self.caps.lock().await;
-        if let Some(cache) = state.cached.as_ref().filter(|cache| cache.until > now_ms()) {
-            return cache.value.clone().ok_or(MarketError::Unavailable);
-        }
-        let loaded = self.load_caps(&mut state).await;
-        let incomplete = loaded
-            .as_ref()
-            .map_or(true, |result| result["incomplete"] == true);
-        state.cached = Some(Snapshot {
-            until: now_ms() + if incomplete { RETRY } else { REFRESH },
-            value: loaded.as_ref().ok().cloned(),
-        });
-        loaded
-    }
-
-    async fn load_caps(&self, state: &mut Caps) -> Result<Value, MarketError> {
-        let listed: Vec<_> = self
-            .markets
-            .binance_contracts()
-            .await?
-            .into_iter()
-            .filter(|pair| pair.contract_type == "PERPETUAL")
-            .collect();
-        let mut caps = self.binance_caps(&listed).await.unwrap_or_default();
-        let now = now_ms();
-        state.coin.retain(|_, (_, time)| *time + RECENT > now);
-        state.contract.retain(|_, (_, time)| *time + RECENT > now);
-        state.contract.extend(
-            caps.iter()
-                .map(|(symbol, value)| (symbol.clone(), (*value, now))),
-        );
-        let missing: Vec<_> = listed
-            .iter()
-            .filter(|pair| !caps.contains_key(&pair.id))
-            .collect();
-        let mut mappings = Vec::with_capacity(missing.len());
-        let mut coins = HashMap::new();
-        let mut incomplete = false;
-        for pair in &missing {
-            let mapping = self.listed_identity(pair).await;
-            if let Ok(Some(id)) = &mapping {
-                coins.insert(id.clone(), coin_symbol(pair).to_owned());
-            }
-            incomplete |= mapping.is_err();
-            mappings.push(mapping);
-        }
-        let mut failed = HashSet::new();
-        let mut ids: Vec<_> = coins
-            .keys()
-            .filter(|id| recent(&state.coin, id, MINUTE).is_none())
-            .cloned()
-            .collect();
-        ids.sort_unstable();
-        for batch in ids.chunks(100) {
-            let params = [
-                ("vs_currency", "usd"),
-                ("ids", &batch.join(",")),
-                ("per_page", &batch.len().to_string()),
-            ];
-            match self.gecko("coins/markets", &params).await {
-                Ok(rows) if rows.is_array() => {
-                    for row in rows.as_array().into_iter().flatten() {
-                        if let Some((id, cap)) = row["id"]
-                            .as_str()
-                            .zip(gecko_cap(row))
-                            .filter(|(id, _)| coins.contains_key(*id))
-                        {
-                            state.coin.insert(id.to_owned(), (cap, now_ms()));
-                        }
-                    }
-                }
-                _ => failed.extend(batch.iter().cloned()),
-            }
-        }
-        incomplete |= !failed.is_empty();
-        if self.fill_cmc(&coins, &mut state.coin).await.is_err() {
-            incomplete = true;
-        }
-        let mut verified = Vec::new();
-        let mut other = Vec::new();
-        for (pair, mapping) in missing.iter().zip(&mappings) {
-            let id = mapping.as_ref().ok().and_then(Option::as_deref);
-            if recent(&state.contract, &pair.id, RECENT).is_some()
-                || id.is_some_and(|id| recent(&state.coin, id, RECENT).is_some())
-            {
-                continue;
-            }
-            if verified_identity(pair).is_some() {
-                verified.push((*pair, id));
-            } else {
-                other.push((*pair, id));
-            }
-        }
-        other.sort_by_key(|(pair, _)| state.attempts.get(&pair.id).copied().unwrap_or_default());
-        let deferred: HashSet<_> = other
-            .iter()
-            .skip(FALLBACK_LIMIT)
-            .map(|(pair, _)| pair.id.as_str())
-            .collect();
-        incomplete |= !deferred.is_empty();
-        for (pair, id) in verified
-            .into_iter()
-            .chain(other.iter().take(FALLBACK_LIMIT).copied())
-        {
-            state.attempts.insert(pair.id.clone(), now_ms());
-            let id = match id {
-                Some(id) => Some(id.to_owned()),
-                None => self.spot_identity(&pair.coin).await.ok().flatten(),
-            };
-            if let Some(id) = id {
-                if let Some(cap) = recent(&state.coin, &id, RECENT) {
-                    state.contract.insert(pair.id.clone(), (cap, now_ms()));
-                    continue;
-                }
-                if let Some(cap) = self.cmc_cap(&id, coin_symbol(pair)).await {
-                    state.coin.insert(id, (cap, now_ms()));
-                    state.contract.insert(pair.id.clone(), (cap, now_ms()));
-                    continue;
-                }
-            }
-            if let Some(cap) = self.supply_estimate(pair).await {
-                state.contract.insert(pair.id.clone(), (cap, now_ms()));
-            }
-        }
-        let mut gaps = Vec::new();
-        for (pair, mapping) in missing.into_iter().zip(mappings) {
-            let id = mapping.as_ref().ok().and_then(Option::as_deref);
-            if let Some(cap) = id
-                .and_then(|id| recent(&state.coin, id, RECENT))
-                .or_else(|| recent(&state.contract, &pair.id, RECENT))
-            {
-                caps.insert(pair.id.clone(), cap);
-            } else {
-                let reason = if deferred.contains(pair.id.as_str()) {
-                    "fallback-pending"
-                } else {
-                    match mapping {
-                        Err(_) => "identity-unavailable",
-                        Ok(None) => "unmapped",
-                        Ok(Some(id)) if failed.contains(&id) => "cap-unavailable",
-                        _ => "cap-missing",
-                    }
-                };
-                gaps.push(json!({"symbol":pair.id,"reason":reason}));
-            }
-        }
-        if incomplete && caps.is_empty() {
-            return Err(MarketError::Unavailable);
-        }
-        Ok(
-            json!({"caps":caps,"total":listed.len(),"incomplete":incomplete && !gaps.is_empty(),"missing":gaps}),
-        )
-    }
-
-    async fn binance_caps(
-        &self,
-        listed: &[Instrument],
-    ) -> Result<HashMap<String, f64>, MarketError> {
-        let response = self
-            .markets
-            .http(
-                BINANCE_WEBSITE,
-                "bapi/composite/v1/public/marketing/symbol/list",
-                &[],
-            )
-            .await?;
-        if response["code"] != "000000" || response["success"] == false {
-            return Err(MarketError::Unavailable);
-        }
-        let data = response["data"]
-            .as_array()
-            .ok_or(MarketError::Unavailable)?;
-        let by_symbol: HashMap<_, _> = data
-            .iter()
-            .filter_map(|row| {
-                let base = row["baseAsset"].as_str().filter(|base| !base.is_empty())?;
-                let symbol = row["symbol"].as_str()?;
-                let cap = positive(&row["marketCap"])?;
-                (row["quoteAsset"] == "USDT" && symbol.strip_suffix("USDT") == Some(base))
-                    .then_some((symbol, (base, cap)))
-            })
-            .collect();
-        Ok(listed
-            .iter()
-            .filter_map(|pair| {
-                if let Some((_, cap)) = by_symbol
-                    .get(pair.id.as_str())
-                    .filter(|(base, _)| *base == pair.base)
-                {
-                    return Some((pair.id.clone(), *cap));
-                }
-                let bundle =
-                    bundled_coin(&pair.base).filter(|bundle| *bundle == coin_symbol(pair))?;
-                let (_, cap) = by_symbol.get(format!("{bundle}USDT").as_str())?;
-                Some((pair.id.clone(), *cap))
-            })
-            .collect())
     }
 
     async fn listed_identity(&self, pair: &Instrument) -> Result<Option<String>, MarketError> {
@@ -571,7 +313,7 @@ impl Research {
         }
         match self
             .markets
-            .instrument(Exchange::Binance, Kind::Spot, &format!("{coin}USDT"))
+            .instrument(Kind::Spot, &format!("{coin}USDT"))
             .await
         {
             Ok(pair) if pair.base == coin && pair.quote == "USDT" => {}
@@ -631,80 +373,6 @@ impl Research {
 
     pub fn slug<'a>(&'a self, id: &'a str) -> &'a str {
         self.aliases[id].as_str().unwrap_or(id)
-    }
-
-    async fn fill_cmc(&self, coins: &CoinIds, caps: &mut Recent) -> Result<(), MarketError> {
-        let missing: Vec<_> = coins
-            .iter()
-            .filter(|(id, _)| recent(caps, id, REFRESH).is_none() && valid_slug(self.slug(id)))
-            .collect();
-        for batch in missing.chunks(100) {
-            let slugs: HashSet<_> = batch.iter().map(|(id, _)| self.slug(id)).collect();
-            let slugs = slugs.into_iter().collect::<Vec<_>>().join(",");
-            let result = self
-                .markets
-                .http(
-                    CMC_QUOTES,
-                    "simple/price",
-                    &[
-                        ("slug", &slugs),
-                        ("convert", "USD"),
-                        ("include_market_cap", "true"),
-                        ("skip_invalid", "true"),
-                    ],
-                )
-                .await?;
-            let rows = result["data"].as_array().ok_or(MarketError::Unavailable)?;
-            let by_slug: HashMap<_, _> = rows
-                .iter()
-                .filter_map(|row| Some((row["slug"].as_str()?, row)))
-                .collect();
-            for (id, symbol) in batch {
-                let Some(row) = by_slug.get(self.slug(id)).filter(|row| {
-                    row["symbol"]
-                        .as_str()
-                        .is_some_and(|value| value.eq_ignore_ascii_case(symbol))
-                }) else {
-                    continue;
-                };
-                if let Some(cap) = row["quotes"]
-                    .as_array()
-                    .and_then(|quotes| quotes.iter().find(|quote| quote["symbol"] == "USD"))
-                    .and_then(|quote| positive(&quote["market_cap"]))
-                {
-                    caps.insert((*id).clone(), (cap, now_ms()));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn cmc_cap(&self, id: &str, symbol: &str) -> Option<f64> {
-        let slug = self.slug(id);
-        let response = self
-            .markets
-            .http(CMC, "cryptocurrency/detail", &[("slug", slug)])
-            .await
-            .ok()?;
-        let row = &response["data"];
-        if row["slug"] != slug
-            || !row["symbol"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(symbol))
-        {
-            return None;
-        }
-        let stats = &row["statistics"];
-        positive(&stats["marketCap"]).or_else(|| {
-            positive(&stats["price"])
-                .zip(positive(&stats["circulatingSupply"]))
-                .map(|(price, supply)| price * supply)
-                .filter(|cap| cap.is_finite())
-        })
-    }
-
-    async fn supply_estimate(&self, pair: &Instrument) -> Option<f64> {
-        self.supply_market(pair).await.as_ref().and_then(gecko_cap)
     }
 
     async fn supply_market(&self, pair: &Instrument) -> Option<Value> {
@@ -800,12 +468,6 @@ fn gecko_cap(row: &Value) -> Option<f64> {
             .map(|(price, supply)| price * supply)
             .filter(|value| value.is_finite())
     })
-}
-fn recent(cache: &Recent, id: &str, max_age: i64) -> Option<f64> {
-    cache
-        .get(id)
-        .filter(|(_, timestamp)| now_ms() - timestamp < max_age)
-        .map(|(cap, _)| *cap)
 }
 fn valid_slug(value: &str) -> bool {
     !value.is_empty()

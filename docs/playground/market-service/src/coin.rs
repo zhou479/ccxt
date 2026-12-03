@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::binance::{number, Binance, Endpoint};
 use crate::history::History;
-use crate::markets::{Exchange, Kind, Markets};
+use crate::markets::{Kind, Markets};
 use crate::now_ms;
 
 const MINUTE: i64 = 60_000;
@@ -176,7 +176,7 @@ async fn liquidations(history: Option<Arc<History>>, symbol: &str) -> Option<Val
 
 /// 基本面摘要：流通市值、总市值和下一次解锁。资料来源慢时最多等 8 秒。
 async fn fundamentals(sources: &Sources<'_>, symbol: &str) -> Option<Value> {
-    let pair = sources.markets.instrument(Exchange::Binance, Kind::Futures, symbol).await.ok()?;
+    let pair = sources.markets.instrument(Kind::Futures, symbol).await.ok()?;
     let overview = tokio::time::timeout(Duration::from_secs(8), sources.research.overview(&pair)).await.ok()?.ok()?;
     Some(fundamentals_summary(&overview))
 }

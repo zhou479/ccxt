@@ -16,7 +16,6 @@
     <div class="brand">量化工作台 <span id="mode-badge" class="badge" title="当前交易模式">读取中</span></div>
     <nav class="nav" id="nav" aria-label="页签">
       <button type="button" class="nav-item" data-page="spikes">异动</button>
-      <button type="button" class="nav-item" data-page="strategy">策略</button>
       <button type="button" class="nav-item" data-page="positions">持仓</button>
       <button type="button" class="nav-item" data-page="review">复盘</button>
       <button type="button" class="nav-item" data-page="settings">设置</button>
@@ -25,28 +24,37 @@
       <span id="freshness" class="chip" title="后台服务的状态">检查中</span>
       <label class="toggle" title="关掉后页面不再定时刷新"><input type="checkbox" id="auto-refresh" checked> 自动刷新</label>
       <button type="button" id="theme-toggle" class="btn ghost small" title="切换明暗主题">主题</button>
-      <button type="button" id="token-toggle" class="btn ghost small" aria-expanded="false" aria-controls="token-panel">令牌</button>
+      <button type="button" id="token-toggle" class="btn ghost small" aria-expanded="false" aria-controls="token-panel">模式</button>
     </div>
   </header>
 
-  <section id="token-panel" class="token-panel" hidden aria-label="令牌与交易模式">
-    <div class="token-panel-inner card">
-      <div class="kv"><span>交易模式</span><strong id="token-mode">—</strong></div>
-      <p class="muted">交易模式（模拟盘 / 实盘）由「设置」里登录的币安账号决定，所有页签都按它；实盘时顶栏徽章和危险按钮变红。</p>
-      <div class="kv"><span>本机令牌</span><strong id="token-state">—</strong></div>
-      <p class="muted">页面打开时已自动带上本机令牌，一般不用管。服务重启后令牌会换，刷新页面即可；也可以把终端里打印的令牌粘贴到这里。</p>
-      <div class="controls">
-        <input id="token-input" type="password" autocomplete="off" placeholder="粘贴令牌（64 位十六进制）" class="grow">
-        <button type="button" id="token-save" class="btn primary">保存</button>
-        <button type="button" id="token-clear" class="btn ghost">清除</button>
-      </div>
-    </div>
+  <!-- 交易模式和令牌：一条长条，点顶栏「模式」展开。密钥在 .env 里配置，这里只切换用哪个。 -->
+  <section id="token-panel" class="mode-strip" hidden aria-label="交易模式与令牌">
+    <span class="strip-label">交易模式</span>
+    <span class="seg" id="mode-seg" role="group" aria-label="交易模式">
+      <button type="button" data-mode="off">关闭</button>
+      <button type="button" data-mode="demo">模拟盘</button>
+      <button type="button" data-mode="live">实盘</button>
+    </span>
+    <span id="mode-confirm" class="strip-group" hidden>
+      <input id="mode-confirm-input" class="strip-input" autocomplete="off" placeholder="输入「实盘」确认" aria-label="输入「实盘」确认切换">
+      <button type="button" id="mode-confirm-ok" class="btn small danger">切到实盘</button>
+      <button type="button" id="mode-confirm-cancel" class="btn small ghost">取消</button>
+    </span>
+    <span id="mode-note" class="muted strip-note"></span>
+    <span class="grow"></span>
+    <span class="strip-group">
+      <span class="strip-label">令牌</span>
+      <span id="token-state" class="muted">—</span>
+      <input id="token-input" class="strip-input" type="password" autocomplete="off" placeholder="一般不用填，服务重启后刷新页面即可" aria-label="粘贴令牌（64 位十六进制）">
+      <button type="button" id="token-save" class="btn small ghost">保存</button>
+      <button type="button" id="token-clear" class="btn small ghost">清除</button>
+    </span>
   </section>
 
   <div id="banner" class="banner" role="alert" hidden></div>
 
   <main class="page" id="page-spikes" hidden></main>
-  <main class="page" id="page-strategy" hidden></main>
   <main class="page" id="page-positions" hidden></main>
   <main class="page" id="page-review" hidden></main>
   <main class="page" id="page-settings" hidden></main>

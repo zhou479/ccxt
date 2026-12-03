@@ -100,185 +100,6 @@ The price movement monitor stores its DingTalk notification preference separatel
 from price monitoring. The monitor watches the Binance USDT perpetual crypto
 directory.
 
-The contract market-cap API starts with one bulk request to the Binance website's market
-catalog and matches its circulating market caps to the USDⓈ-M contract
-directory. For missing assets it shares the overview's CoinGecko and
-CoinMarketCap sources, matching CoinMarketCap batch quotes by slug and
-symbol. It then checks remaining assets in batches of individual requests.
-Partial results refresh sooner to continue coverage.
-If neither source provides a usable market cap, compatible contracts can
-use an estimate from Binance's open-interest snapshot and circulating supply.
-The token overview displays current circulating and maximum-supply market
-caps once per asset.
-
-Research shows the Binance long/short liquidation risk chart. The snapshot
-API at GET /api/markets/liquidations?symbol=JCTUSDT returns price bands and
-their openInterestShare and riskLevel. The chart grades modeled position
-concentration if the mark price reaches each band. It exposes the price
-bounds, direction, mark price and snapshot coverage. The API also retains
-the modeled band notional fields for strategy calculations.
-
-Live estimates allocate new positions across 1x, 2x,
-3x, 4x, 5x, 7x, 10x, 20x, and 50x. They read the Binance public leverage
-and margin schedule and use `binance-position-calibrated-2026-11-20`. A contract
-with a maximum below 50x receives the 50x
-weight at 20x. If its maximum is below 20x, all weight above that maximum
-is assigned to the maximum.
-The server fetches
-the full public table in one request and caches validated schedules by symbol
-for one hour. When a refresh fails or omits a symbol, its last validated
-schedule can be used for up to 24 hours from its fetch time. A new estimate
-requires a complete exchange schedule. Trigger prices use the maintenance rate and deduction
-for the modeled account notional at the trigger. Representative entry
-notionals are twice the first bracket cap, limited to 95% of the largest cap
-permitted at that leverage.
-The model prefers the longest complete 360-, 180-, 60-, or 30-day
-CoinGecko daily circulating market-cap window and can use a complete 30- or
-7-day Binance/CMC window as a fallback.
-Contracts listed on Binance for less than 30 days can use available
-post-listing daily samples. The cap bands have upper bounds of USD 30M,
-200M, 1B, 4.5B, 15B, and 45B, with the last band starting at 45B. The factors
-from lowest to highest are 0.4681, 0.6029, 0.7765, 1.0000, 1.2879, 1.6586,
-and 2.1361. Without market cap history, BTCUSDT and ETHUSDT use the highest band
-and other contracts use the neutral band (1.0000).
-
-At each modelled opening, count five-minute mark-price candles in the previous
-24 hours whose range (high minus low, divided by open) strictly exceeds each
-of 0.5%, 1%, 2%, 4%, and 8%. Use the highest threshold exceeded by at least five
-of the 288 completed candles. Levels 1 to 6 use factors of 1.0000, 0.6970,
-0.4858, 0.3386, 0.2360, and 0.1645. The level falls as qualifying candles leave the
-rolling window. Level 1 (1.00) applies if no threshold
-qualifies or the window is incomplete. Once opened, each modeled cohort keeps
-its leverage. The latest `leverageWeighting` describes newly opened positions.
-The API exposes the market-cap, volatility, and combined factors, and the
-panel shows the current long and short weights and effective margin rates.
-
-The table gives the starting allocations at a combined factor of 1.
-
-| Position side | 1x | 2x | 3x | 4x | 5x | 7x | 10x | 20x | 50x |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Long | 65.3934% | 20.9614% | 5.7870% | 3.2557% | 0.1497% | 0.0050% | 3.0976% | 0.7774% | 0.5728% |
-| Short | 50.4771% | 40.1545% | 2.9852% | 5.8738% | 0.2741% | 0.0050% | 0.0050% | 0.0050% | 0.2202% |
-| Effective margin at 0.5% maintenance | 100.00% | 64.85% | 43.18% | 32.35% | 20.00% | 14.29% | 10.00% | 3.65% | 1.55% |
-
-Multiply the 5x, 7x, 10x, 20x, and 50x base weights by the product of the
-market-cap and volatility factors. The remainder goes to 1x through 4x in
-order, using 68.5483%, 21.9727%, 6.0662%, and 3.4128% for longs and
-50.7355%, 40.3601%, 3.0005%, and 5.9039% for shorts.
-Each allocation creates one modeled cohort for its side, entry and leverage.
-For each leverage after fallback, derive an effective maintenance rate from the
-Binance bracket rate minus its deduction divided by the representative notional.
-The effective margin rate adds a calibrated multiple of the buffer between that
-rate and `1 / leverage`. The multipliers for 1x through 4x, above 4x through 10x,
-and above 10x are 1.30, 1.00, and 0.70. The 1x rate is capped at 100%.
-The model multiplies entry price by the effective margin rate to get margin per
-unit. Individual account balances, deposit timing, and fees are outside the inputs.
-The reconstruction starts with no modeled positions. The first observed open
-interest is the baseline for measuring changes; existing positions at that
-point are not assigned entry or liquidation prices. The model adds positions
-from later net increases and estimated turnover. Net increases use the
-five-minute mark close as the entry proxy.
-Nonpositive liquidation prices are excluded from price bands.
-`positionAddScenario` assigns up to 20% of a positive open-interest change
-per side to one-time adds to surviving cohorts. A cohort must have closed at
-least halfway from its entry to its liquidation price. The added tranche uses
-the same leverage and effective margin rate. The model assigns size only where
-the combined liquidation price moves farther from the mark, with a cap of 25%
-of each eligible cohort's surviving size. It deducts allocated size from the
-same-side quantity available for new cohorts. This is an uncalibrated scenario.
-The model removes levels crossed by the mark after formation and uses regular
-contract candle volume to estimate position exits and replacements. After
-accounting for the absolute net open-interest change, it assigns 50% of the
-remaining volume equally to offsetting double opens and double closes. The
-rest is single-side turnover.
-For rising candles, 65% of single-side turnover is assigned to long exits
-and 35% to short exits. Falling candles reverse those shares. Flat candles,
-or candles without a verified open, use equal shares. Single-side turnover
-uses the contract's five-minute volume-weighted average trade price for new
-entries, computed as quote volume divided by base volume. It falls back to the
-mark close if the average is unavailable. Net OI increases and replacements
-from offsetting double opens use the mark close. For each side, offsetting
-double closes and single-side turnover apply exponential retention to the
-stock remaining after the net OI reduction, with mean open interest as the
-rate denominator.
-Cohorts crossed earlier in the candle are removed first. Their quantities
-offset same-side net OI reductions, then offsetting double closes, then
-single-side turnover. Net OI reductions exit profitable cohorts proportionally,
-then other eligible and unidentified starting stock proportionally. Losing
-positions whose mark close moves at least halfway toward
-their liquidation trigger are used last for net reductions.
-For each side, the remaining exit quantity from offsetting double closes and
-turnover is split in a 60/30/9/1 ratio. The 60% share favors smaller absolute
-moves from entry, with
-greater distance from the liquidation trigger as a tie-breaker. The 30% share
-uses unidentified starting stock first, then the earliest opening times among
-cohorts eligible for the main allocation. Equal opening times favor greater
-distance from liquidation. The 9% share goes to the positions with the highest
-positive returns first. The 60% and 9% allocations use a reference price that blends
-mark close and trade VWAP by the respective remaining double-close and turnover
-exit quantities. The 1% share is allocated proportionally across near-liquidation
-losing positions. Unfilled 30%, 9%, and 1% shares go to the 60% allocation. If
-that allocation exhausts eligible modeled positions, it uses unidentified starting stock and
-then remaining near-liquidation positions proportionally. These exits retain the
-trigger and collateral of surviving positions. `positionExitScenario` records
-these model parameters in live and replay responses.
-Gross turnover can exceed endpoint open interest because a position can change
-hands repeatedly. Estimated surviving new exposure enters the model at the
-next candle boundary. If reported volume is below the absolute net open-interest change, the
-model uses only the net open-interest update.
-Each band is 1% of the current mark price. Divide the sum of its modeled
-position quantities by the latest open interest on the same side. Shares
-of at least 6% are extreme risk, 3% to below 6% are high risk, 0.25% to below
-3% are elevated, and other occupied bands are low risk. The chart refreshes about once a
-minute. Every high- and extreme-risk band can be selected in the list, which shows up
-to three entries per side at a time and scrolls for the rest.
-The grades express modeled exposure conditional on price reaching the band.
-The coverage field divides each side’s charted quantity by the same open
-interest, showing the nonnegative remainder as unassigned.
-
-The live estimate requires a full 24-hour window of five-minute open interest,
-mark candles, and contract volume. For contracts listed within that window,
-it starts at the first published open-interest point after listing. Missing
-data inside the required range causes the estimate to fail. Earlier mark
-candles supply volatility inputs for the positions opened near the start.
-
-Opening a contract’s risk chart also subscribes to Binance USDⓈ-M Futures
-at `/market/ws/<symbol>@forceOrder`. The panel sums completed orders with
-positive filled quantity by exchange trade time in five-minute windows.
-A SELL is a long liquidation, and a BUY is a short liquidation. Each
-reported amount is average fill price times cumulative filled quantity.
-
-The model uses the latest snapshot received by the window's opening time,
-with market data no more than three minutes old. After the mark candle
-closes, its low triggers long positions and its high triggers short
-positions. The model sums each reached position's quantity times its
-liquidation price. The table shows both sides, their total, the difference
-from Binance, and the relative error where the reported amount is positive.
-The public stream is sampled. The table labels partial coverage and
-withholds differences when a window lacks a prior snapshot or continuous
-stream coverage. Each visit starts a new in-memory session with up to 48
-closed windows. A closed connection retries automatically.
-
-The earlier `binance-swolecharts-2026-11-19` profile used tiers up to 100x.
-Its calibration fitted 47 contracts using the seven days
-ending November 12 at 11:00 UTC. The following seven days were held out.
-On 82 contracts with comparable observations, the median absolute percentage
-error of the seven-day total fell from 85.5% to 64.0%. The new estimate was
-closer for 65 contracts. The pooled total moved from 3.0% below the reference
-to 12.7% above it. For the 35 contracts excluded from training, the median
-error fell from 86.0% to 67.6%. Weight normalization and leverage ceilings
-were verified for the 764 active Binance USDT perpetuals. The SwoleCharts
-market directory matched 521 of those contracts at capture time.
-[SwoleCharts API documentation](https://swolecharts.com/developers)
-
-The seven-day amount figures above apply to that earlier profile. An earlier
-alert score was fitted on the first four days of the November 12–19 replay
-using five contracts. On the last three days across six contracts, including
-BTC, mean average precision by contract, direction and day rose from 16.8%
-to 20.9%. Using the same conservative price confirmation, the previous score
-confirmed zero alerts and the fitted score confirmed 29, of which 24 fell
-in a Swolecharts event interval. This covered 24 of 891 recorded event intervals.
-
 Token details read supply limits, locked balances, and release records from
 `lib/coin-unlock-snapshot.json`. The importer matches sources to perpetual
 contracts using CoinGecko's contract identities. It combines CoinMarketCap
@@ -369,52 +190,11 @@ approximate because the displayed balances are rounded. The BTC snapshot
 uses the same six-hour cache. Other native chains without a verified source
 show a coverage message.
 
-The perpetual market details show the latest settled funding rate, the
-exchange's estimate for the upcoming settlement, and up to 12 previous
-settlements. Strategies can reuse `getMarketFundingRates(pair)` or call
-`GET /api/markets/funding-rates?exchange=binance&symbol=BTCUSDT`.
-OKX uses its instrument ID, such as `BTC-USDT-SWAP`. `previous` is the first
-entry in newest-first `history`. `next` is the upcoming estimate. Each
-entry has a decimal `rate` (0.0001 means 0.01%) and millisecond `time`.
-The server shares snapshots by exchange and contract for up to 30 seconds.
-
-Perpetual order-book snapshots are available through
-`GET /api/markets/order-book?exchange=binance&symbol=BTCUSDT`
-or the corresponding OKX instrument ID. Price levels contain a USDT price
-and base-asset quantity, including converted OKX contract quantities.
-The market page refreshes depth about every five seconds, requesting up to
-1,000 levels per side from Binance and 5,000 from OKX. The table shows the
-first 1,000 levels per side in ten groups of 100 with each group's price
-range and quoted notional.
-
-The app refreshes the lists every 15 seconds and also reacts to Binance
-futures `!contractInfo` notifications. Futures and spot show taker buy
-and sell turnover. Alpha shows total turnover because its public trade
-direction field is deprecated. The 5-second, 30-second, and 1-minute
-windows refresh every second from live trades. The 5-minute, 1-hour,
-24-hour, and 7-day windows refresh after each closed minute.
-OKX shows taker buy and sell turnover from live trades for short windows.
-Until live trades cover a full minute, the one-minute row shows the last
-closed candle's quote turnover. Longer perpetual windows use OKX's completed
-contract taker-volume periods and show each window's cutoff. Longer spot
-windows fill in as the live stream covers each full window. Confirmed candle
-totals are available while directional data is missing.
-
-The perpetual turnover panel shows the selected exchange's volume multiple to
-two decimal places. It divides the most recent completed UTC day's quote volume
-by the mean of up to 180 preceding full trading days. The server caches a valid
-multiple until the next UTC day.
-
-Use the price monitor embedded in the market page to watch all listed Binance
-USDT perpetual contracts. **异动监控策略** and **告警记录** start collapsed on
-each page load. Monitoring starts off by default.
-Confirm the prompt after switching the strategy on or off. Turning it off
-closes the price stream and cancels pending checks.
-In local mode, turn on **异动监控策略 → 启用策略** to activate the Rust monitor.
-It keeps monitoring after the browser closes, for as long as the launcher
-is running. To run the saved rule independently of the web app, use
-`start-playground.cmd monitor` or `npm run monitor`. On the public
-Playground, keep the market page open for browser-based monitoring.
+The price monitor watches all listed Binance USDT perpetual contracts. It runs
+inside the Rust service, so it keeps monitoring after the browser closes, for as
+long as the service is running. Monitoring starts off by default: turn it on in
+the rule bar at the top of the workbench's 「异动」 tab. Turning it off closes the price
+stream and cancels pending checks.
 Set the window in whole seconds (10 to 300, default 30)
 and enable upward alerts, downward alerts, or both, with separate thresholds.
 Both thresholds range from 2% through 100%, inclusive. Previously saved
@@ -465,22 +245,13 @@ the baseline-to-window turnover in units of 10,000 USDT, for example
 `成交额3.25倍(12万 -> 39万)`. Upgrades show the turnover comparison from
 the first checked window of the same series.
 
-On Windows, launch with `start-playground.cmd` and open **交易策略 → 钉钉推送**
-on the local market page. Paste the group robot Webhook and, if signing is
-enabled, its signing secret. Click **保存并启用**, then **发送测试消息** to check
-delivery. On the local settings page, enter up to 500 characters of custom text
-or leave the test message field blank to send the default. Then click
-**异动监控策略 → 开启钉钉通知** to send confirmed alerts
-from the monitor. Notifications start off by default.
-**停止钉钉通知** stops sending while alerts continue to appear on the page.
-Use **暂停推送** or **恢复推送** for the server-wide robot setting.
-Existing `DINGTALK_WEBHOOK_URL` and
-`DINGTALK_WEBHOOK_SECRET` values act as a fallback until a robot is saved on
-the local page. To enable editing when starting the server manually, set `PLAYGROUND_LOCAL_SETTINGS=1`
-and bind Next.js to `127.0.0.1`. Browser requests to send notifications
-also require local settings mode.
+DingTalk is configured only in `.env`: `DINGTALK_WEBHOOK_URL` and, if the robot
+has signing enabled, `DINGTALK_WEBHOOK_SECRET`. Restart the service after changing
+them. The startup log and the 「设置」 tab show whether it is configured; the
+「设置」 tab can send a test message (up to 500 characters, or blank for the
+default). Turn on **钉钉通知** in the 「异动」 tab's rule bar to send confirmed
+alerts. Notifications start off by default; turning them off keeps alerts on the page.
 Templates, delivery, and Webhook signing are implemented in the Rust service.
-The browser submits typed events using `lib/strategy-notification-events.ts`.
 
 The local monitor stores its rule, price triggers, alerts and latest DingTalk
 delivery attempts in `.cache/market-monitor/monitor.sqlite`. Both processes
@@ -549,13 +320,12 @@ USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
 两侧手续费分别按普通用户 Taker 费率 0.05% 估算，净盈亏不计资金费。
 止损止盈触发后按实际订单查询成交，缺少可核实成交数据时显示空值。
 
-本机页面的 **交易策略 → 账号设置** 集中配置钉钉机器人和币安账户。
-币安账户只提供模拟盘和实盘登录。登录时核对 API Key 和双向持仓设置；
-已登录时须先登出才能登录其他账号。有进行中的策略交易时须先结束交易才能登出。
-凭据以本机 JSON 文件保存，默认路径为 `.cache/market-monitor/monitor.binance-account.json`
-（相对于 `docs/playground`），自定义数据库时会随数据库路径变化。页面不回读凭据。
-文件内容未加密，Unix 下新文件权限为 `0600`，Windows 使用目录的文件访问权限。
-登出会用无凭据的状态替换该文件。仅当该文件不存在时使用以下环境变量作为后备配置：
+币安密钥和钉钉机器人只在 `.env` 里配置（2026-12-03 起，页面上不再填写、不再保存密钥），改了要重启服务。
+启动时终端打印配置检查（当前模式、模拟盘 / 实盘配好没有、钉钉配好没有），「设置」页显示同样的结果。
+用哪个模式在页面顶栏 **模式** 长条里切换：只能切到配好了密钥的模式，切实盘要手输「实盘」，
+有进行中的交易时不能切换；切换时核对 API Key 和双向持仓设置。切换结果只保存模式本身（不含密钥），
+路径为 `.cache/market-monitor/monitor.binance-account.json`（相对于 `docs/playground`，自定义数据库时随数据库路径变化），
+没切换过时按 `PLAYGROUND_TRADING_MODE`。旧版本在页面上登录时存进这个文件的密钥不再读取，下次切换模式时会被覆盖掉。
 
 | 取值 | 含义 | 需要的环境变量 |
 | --- | --- | --- |
@@ -657,7 +427,8 @@ USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
    node scripts/start-rust-markets.mjs
    ```
 
-4. 在本机 **交易策略 → 账号设置 → 币安账号** 选择「模拟盘」，填 Key 和 Secret 后点击 **登录**。
+4. 把 Key 和 Secret 写进 `docs/playground/.env` 的 `BINANCE_DEMO_API_KEY`、`BINANCE_DEMO_API_SECRET`，重启服务；
+   终端会打印「模拟盘：已配置」。在页面顶栏点 **模式**，选「模拟盘」。
 
 #### 测试方法
 
@@ -676,7 +447,7 @@ USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
 
 **第 2 步：检查连接（只读，不下单）**
 
-浏览器打开 <http://127.0.0.1:3000/#settings>，看 **币安账号** 和 **测试下单** 两块：
+浏览器打开 <http://127.0.0.1:3000/#settings>，看 **配置检查** 和 **测试下单** 两块：
 
 - 顶部显示橙色「模拟盘」标签和「可用 xxx USDT」，说明 Key 有效、连接的是模拟盘；
 - 显示「余额读取失败：API-key format invalid（-2014）」等错误，说明 Key 填错或不是模拟盘 Key。
@@ -728,8 +499,8 @@ USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
 
 1. 先在模拟盘完成上面第 3、4 步的全部测试。
 2. 实盘 API Key 只开「合约交易」权限，**不要开提现**，并绑定 IP 白名单。
-3. 在实盘 USDⓈ-M 账户启用双向持仓。在 Playground 的 **账号设置** 登出旧账户后选「实盘」，
-   填实盘 Key 和 Secret，并勾选真实资金下单确认后登录。
+3. 在实盘 USDⓈ-M 账户启用双向持仓。在 `.env` 里填 `BINANCE_API_KEY`、`BINANCE_API_SECRET` 和
+   `PLAYGROUND_LIVE_TRADING_CONFIRM=YES_I_UNDERSTAND_REAL_MONEY`，重启服务后在顶栏 **模式** 选「实盘」并手输「实盘」确认。
 4. 实盘单笔上限默认 20 USDT，建议先用最小金额测试。仓库规定实盘测试每笔不得超过 25 美元。
 5. 页面显示红色「实盘」标签，下单确认弹窗会额外提示「实盘，真实资金」。
 
@@ -737,14 +508,18 @@ USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
 
 本机运行 `node scripts/start-rust-markets.mjs` 后打开 <http://127.0.0.1:3000>。页面由 Rust 服务直接下发
 （`market-service/web/`：一个 HTML、一个 CSS、几个原生 JS 模块，编进二进制，不需要构建工具），只在本机模式下可用。
-五个页签按「发现 → 规则 → 管理 → 复盘」组织：
+四个页签按「发现 → 管理 → 复盘 → 设置」组织（2026-12-03 起「策略」页签并进了「设置」）：
 
-- **异动**：监控状态和今天的数字；最近告警的体检卡，点开就地看这个币的走势、持仓量、爆仓、资金费率、盘口和基本面；
+- **异动**：顶部规则条（启停监控、开关钉钉通知、直接改窗口 / 涨跌幅 / 成交额倍数，改动时预估最近 24 小时会告警几次）；
+  今天的数字；最近告警是一张表：涨跌、成交额倍数、持仓 15 分、爆仓 5 分、资金费率、BTC 同期、24h 成交额和「几加几减」，
+  数字按体检结论上色（绿 = 加分，红 = 减分）；点一行展开文字分析、走势、持仓量、爆仓、资金费率、盘口和基本面；
   实时雷达和全部异动记录折叠在下面。
-- **策略**：异动规则和交易保护规则，保存前预估最近 24 小时会告警几次；启停监控、开关钉钉通知。
 - **持仓**：账户、交易保护状态（暂停 / 恢复、对账、一键全平）、每笔持仓、累计盈亏曲线和交易记录；平仓先预览再确认。
 - **复盘**：信号统计、告警影子记录（体检准不准）、成本校准、持币集中度和研究数据管理。
-- **设置**：币安账号（模拟盘 / 实盘）、钉钉推送、测试下单和后台服务状态。
+- **设置**：账号与推送的配置状态（密钥、钉钉都在 `.env` 里，这里只读，不显示变量名；缺哪些变量只在启动终端里写）、
+  发钉钉测试、交易保护规则（单笔上限、同时持仓、杠杆、每日亏损、单币冷却、滑点上限，排成一行）、测试下单（一行）和后台服务状态。
+- **顶栏「模式」**：点开是一条长条，切换关闭 / 模拟盘 / 实盘（实盘手输确认），右边是令牌（一般不用管）；
+  有配置问题时按钮变黄，长条里写明缺什么。
 
 各页的细节和约定见下面「工作台的页面与约定」。本节之后到「工作台的页面与约定」之前的几节，是各功能加入时的记录：
 功能本身都还在（搬进了新页面），但里面提到的 `app/workbench/`、`app/markets/`、`lib/*.ts` 等前端文件已在 2026-12 删除。
@@ -936,7 +711,7 @@ from **Examples…**.
 - 体检功能上线前的告警没有体检数据。
 
 后端 `market-service/src/checkup.rs`（取数、判断规则和测试），接在 `monitor.rs` 的告警确认之后；
-前端 `app/workbench/monitor/spike-checkup.tsx`、`lib/spike-checkup.ts`（含测试）。
+页面上的体检在 `market-service/web/js/pages/spikes.js`（点开告警那一行）。
 
 ### 工作台的页面与约定（2026-12 参考 arb-bot 重做）
 
@@ -958,19 +733,21 @@ node scripts/start-rust-markets.mjs
 - **后台任务守护**：异动监控、雷达、存档、交易检查、信号补算任一崩溃，记下原因并在 5 秒后自动重启。
   `GET /healthz` 如实反映状态（任务不在运行、异动监控进程离线、币安限频冷却中都返回 503 并写明原因），顶栏随时显示。
 - **限频冷却**：币安返回 429 时这一路请求暂停 30 秒，418（临时封禁）暂停 120 秒，冷却期间不再发请求，避免被封 IP。
-- **异动页**（第 3 阶段）：监控状态和今天的数字；最近告警的体检卡（可按方向筛选、只看加分多于减分），点开卡片就地看这个币的
+- **异动页**（第 3 阶段；2026-12-03 改成顶部规则条 + 告警表格，规则不用再跳页面改）：今天的数字；
+  最近告警（可按方向筛选、只看加分多于减分），点开一条就地看体检和这个币的
   走势（1 分钟 K 线）、持仓金额、最近 1 小时爆仓、资金费率和基差、盘口价差和 ±1% / ±2% 深度、流通市值和下一次解锁
   （`GET /api/markets/coin`，后端一次算好，取不到的部分写明「没取到」）；实时雷达折叠在下面，展开才加载；全部异动记录可以隐藏。
-- **策略页**（第 3 阶段）：异动规则和交易保护规则都能在页面上改，保存前右边按草稿规则预估最近 24 小时会告警几次
-  （`POST /api/markets/background-monitor/preview`）；交易保护规则（`PUT /api/trading/limits`）模拟盘和实盘分开保存，
+- **规则条**（`web/js/pages/spike-rule.js`）：改参数时按草稿预估最近 24 小时会告警几次
+  （`POST /api/markets/background-monitor/preview`），有未保存修改时自动刷新不覆盖输入框；还没保存过规则时「启用监控」按输入框的参数保存并启用。
+- **交易保护规则**（原策略页，现在在设置页，`web/js/pages/limits.js`）：`PUT /api/trading/limits`，模拟盘和实盘分开保存，
   放宽保护要勾选确认，保存后立即对新开仓生效。
 - **持仓页**（第 4 阶段）：账户（权益、可用、今日已实现、浮动盈亏、累计和胜负笔数、今日亏损额度进度条）；交易保护（暂停 / 恢复、
   对账结果、一键全平）；每笔持仓一张卡；累计已实现盈亏曲线；交易记录（服务端分页筛选 `GET /api/trading/records`，
   隐藏 / 找回、不计入统计 `POST /api/trading/records`，详情里是订单、执行报告和盈亏核对）。平仓和一键全平先预览
   （`POST /api/trading/close/preview`、`GET /api/trading/close-all/preview`，现拉盘口算预估成交价和预估盈亏）再确认；
   实盘平仓手输币种名、一键全平手输「全平」，后端同样校验。确认期间不自动刷新；出错或结果未知就锁住按钮，核对后手动解锁。
-- **设置页**（第 4 阶段）：币安账号（模拟盘 / 实盘）、钉钉推送、测试下单（预览 → 确认）和后台服务状态。密钥输入框是密码框，
-  保存后清空，页面只显示是否已连接。表单骨架只画一次，定时刷新不会冲掉正在输入的内容。
+- **设置页**（第 4 阶段；2026-12-03 起密钥和钉钉改由 `.env` 配置，这里只读显示配置检查）：发钉钉测试、测试下单（预览 → 确认）
+  和后台服务状态。表单骨架只画一次，定时刷新不会冲掉正在输入的内容。切换模式在顶栏 `PUT /api/trading/mode`。
 - **复盘页**（第 5 阶段）：统计都在后端 `market-service/src/review.rs` 算好，页面只显示，每块结论用大白话写在最上面、明细折叠。
   - 异动信号统计（`GET /api/review/signals`）：历史扫描或实时告警的样本，按方向、成交额倍数、行情类型、成交额、成本筛选，
     看各种出场方式扣成本后能不能「可信」地赚钱、异动之后的走势、按某个指标分组对比；页面里可以开始新的历史扫描。
@@ -994,7 +771,7 @@ node scripts/start-rust-markets.mjs
 | --- | --- |
 | `index.html`、`style.css`、`theme.js` | 页面骨架、样式（明暗两套）、首屏前设置主题 |
 | `js/util.js`、`js/core.js`、`js/charts.js`、`js/app.js` | 转义模板和格式化（有 Node 测试）、请求和令牌、手画 SVG 图表、页签和定时刷新 |
-| `js/pages/spikes.js`、`strategy.js`、`positions.js`、`review.js`、`settings.js` | 五个页签 |
+| `js/pages/spikes.js`、`positions.js`、`review.js`、`settings.js` | 四个页签（`spike-rule.js` 是异动页的规则条，`limits.js` 是设置页的交易保护规则） |
 
 旧路径 `app/workbench/xxx`、`app/markets/xxx` 和只给它们用的 `lib/*.ts`（行情代理、信号统计、交易类型等）都已删除；
 `app/` 和 `lib/` 里剩下的是代码运行器（`app/page.tsx`、`components/`、`lib/runners/` 等）和 Rust 用到的币种数据（`lib/*.json`）。
@@ -1007,6 +784,11 @@ node scripts/start-rust-markets.mjs
 - `review.rs`：按成交额分档的成本、独立事件编号、前后两半、「可信」标准和分组（原来的 `lib/research-core.ts`、
   `lib/signal-stats.ts` 搬过来的）、告警影子记录和成本校准，以后新的回测也复用这一套。
 - 原 `market-service/src/research.rs`（币种调研：市值、持币、解锁）改名为 `coins.rs`。
+- 2026-12-03 清理：删掉旧前端留下、新页面没用到的公共行情接口（合约目录、市值、基本面、行情、深度、资金费率、
+  强平风险图、成交额、告警上下文）和 `GET /api/signals`，以及只给它们用的 `liquidation/`、`volume.rs`；
+  `markets.rs` 只保留币安合约和现货（现货只用来核对币种身份），OKX 和币安 Alpha 已删。
+  ccxt 用 panic 报的交易所错误（调用处已接住）不再刷屏，程序自己的 panic 照常打印（`main.rs` 的 `quiet_exchange_errors`）。
+  Docker 镜像只装代码运行器，不再编译 Rust。
 
 **其余拆分的后端文件**（只移动代码，行为不变）
 
@@ -1015,7 +797,6 @@ node scripts/start-rust-markets.mjs
 | `trading.rs` | `trading/settings.rs`（账户设置）、`records.rs`（交易记录结构）、`exchange.rs`（ccxt 下单接口）、`execute.rs`（开仓、平仓、到期检查）、`reconcile.rs`（对账和补全成交）、`guard.rs`、`overview.rs` |
 | `routes.rs` | `routes/market.rs`、`monitor.rs`、`orders.rs`、`research.rs` |
 | `radar.rs` | `radar/state.rs`（数据和解析）、`radar/snapshot.rs`（给页面的快照） |
-| `liquidation.rs` | `liquidation/loader.rs`（取数和缓存）、`liquidation/model.rs`（估算模型） |
 | `tokenomics.rs` | `tokenomics/events.rs`（解锁事件的解析与合并） |
 
 **公共行情请求**：`binance.rs` 原来只有一个 ccxt 客户端，所有公共请求排队一个个发，翻页下载历史时会拖慢监控和页面。
@@ -1101,7 +882,8 @@ the container's `/etc/hosts` and a non-root `/home/playground`, and a crash
 > Docker Desktop on Apple Silicon (arm64) — Python is skipped there and the build
 > continues. On a normal **amd64 Linux server** (or native arm64 hardware) all
 > runtimes work. To build directly from `docs/playground`, run
-> `docker build --platform linux/amd64 --build-context rust_sdk=../../rust .`.
+> `docker build --platform linux/amd64 .`. The image contains only the code
+runner; the quant workbench (Rust service) runs locally and is not built into it.
 
 ## Production: docs.ccxt.com/playground
 

@@ -1,5 +1,8 @@
 //! 交易账号设置：下单模式（关闭 / 模拟盘 / 实盘）、API Key、单笔上限和风控参数。
-//! 本机账号设置优先于环境变量；实盘必须额外确认。
+//!
+//! 密钥只从 .env（环境变量）读，页面上不填、不保存：模拟盘 BINANCE_DEMO_API_KEY / BINANCE_DEMO_API_SECRET，
+//! 实盘 BINANCE_API_KEY / BINANCE_API_SECRET，实盘还要 PLAYGROUND_LIVE_TRADING_CONFIRM 这道总开关。
+//! 当前用哪个模式可以在顶栏切换，只保存模式本身（不含密钥）；没切换过时按 PLAYGROUND_TRADING_MODE。
 
 use super::*;
 
@@ -11,29 +14,58 @@ pub enum Mode {
     Live,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AccountConfig {
-    pub(super) mode: Mode,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(super) api_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(super) secret: String,
-    #[serde(default)]
-    pub(super) confirm_live: bool,
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Demo => "demo",
+            Mode::Live => "live",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Off => "关闭下单",
+            Mode::Demo => "模拟盘",
+            Mode::Live => "实盘",
+        }
+    }
 }
 
+/// 页面上显示的原因不写 .env 变量名；具体缺哪个变量只在启动终端里打印（见 `env_names`）。
+pub const MISSING_KEYS: &str = "密钥没配置（.env）。";
+pub const LIVE_SWITCH_OFF: &str = "实盘总开关没打开（.env）。";
+
+/// 这个模式在 .env 里要填的变量名，只给启动终端用。
+pub fn env_names(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Demo => "BINANCE_DEMO_API_KEY、BINANCE_DEMO_API_SECRET",
+        Mode::Live => "BINANCE_API_KEY、BINANCE_API_SECRET、PLAYGROUND_LIVE_TRADING_CONFIRM=YES_I_UNDERSTAND_REAL_MONEY",
+        Mode::Off => "",
+    }
+}
+
+/// 切换到实盘时要手输的确认文字。
+pub const LIVE_SWITCH_CONFIRM: &str = "实盘";
+
+/// 本机保存的下单模式：只存模式，不存密钥。
+#[derive(Deserialize, Serialize)]
+pub(crate) struct SavedMode {
+    pub(super) mode: Mode,
+}
+
+/// 顶栏切换模式的请求。
 #[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "lowercase")]
-pub enum AccountChange {
-    Login {
-        #[serde(flatten)]
-        config: AccountConfig,
-    },
-    Logout {
-        #[serde(rename = "accountRevision")]
-        account_revision: String,
-    },
+#[serde(rename_all = "camelCase")]
+pub struct ModeChange {
+    pub mode: Mode,
+    pub account_revision: String,
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+fn env_value(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|value| !value.trim().is_empty())
 }
 
 pub struct Settings {
@@ -57,13 +89,23 @@ pub struct Settings {
 
 impl Settings {
     pub fn from_env() -> Self {
-        Self::from_lookup(|key| std::env::var(key).ok().filter(|value| !value.trim().is_empty()))
+        Self::from_lookup(env_value)
     }
 
+    /// 按指定模式读 .env 里的密钥和参数。
+    pub fn for_mode(mode: Mode) -> Self {
+        Self::for_mode_with(mode, env_value)
+    }
+
+    pub(super) fn for_mode_with(mode: Mode, get: impl Fn(&str) -> Option<String>) -> Self {
+        Self::from_lookup(|key| if key == "PLAYGROUND_TRADING_MODE" { Some(mode.name().into()) } else { get(key) })
+    }
+
+    /// 启动时的设置：在顶栏切换过就用保存的模式，否则按 PLAYGROUND_TRADING_MODE。密钥都从 .env 读。
     pub fn load(path: &Path) -> Self {
         match std::fs::read(path) {
-            Ok(content) => match serde_json::from_slice::<AccountConfig>(&content) {
-                Ok(account) => Self::from_account(&account),
+            Ok(content) => match serde_json::from_slice::<SavedMode>(&content) {
+                Ok(saved) => Self::for_mode(saved.mode),
                 Err(_) => Self::unreadable_account(),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::from_env(),
@@ -71,24 +113,18 @@ impl Settings {
         }
     }
 
-    pub(super) fn unreadable_account() -> Self {
-        let mut settings = Self::from_lookup(|_| None);
-        settings.problem = Some("无法读取保存的币安账号设置，请重新配置。".into());
-        settings
+    /// 旧版本在页面上登录时把密钥存进了这个文件；现在不再读，下次切换模式时会被覆盖掉。
+    pub fn has_legacy_keys(path: &Path) -> bool {
+        std::fs::read(path)
+            .ok()
+            .and_then(|content| serde_json::from_slice::<Value>(&content).ok())
+            .is_some_and(|saved| saved.get("apiKey").is_some() || saved.get("secret").is_some())
     }
 
-    pub(super) fn from_account(account: &AccountConfig) -> Self {
-        Self::from_lookup(|key| match key {
-            "PLAYGROUND_TRADING_MODE" => Some(match account.mode {
-                Mode::Off => "off",
-                Mode::Demo => "demo",
-                Mode::Live => "live",
-            }.into()),
-            "BINANCE_DEMO_API_KEY" | "BINANCE_API_KEY" => Some(account.api_key.clone()).filter(|key| !key.is_empty()),
-            "BINANCE_DEMO_API_SECRET" | "BINANCE_API_SECRET" => Some(account.secret.clone()).filter(|secret| !secret.is_empty()),
-            "PLAYGROUND_LIVE_TRADING_CONFIRM" => account.confirm_live.then(|| LIVE_CONFIRMATION.into()),
-            _ => std::env::var(key).ok(),
-        })
+    pub(super) fn unreadable_account() -> Self {
+        let mut settings = Self::from_lookup(|_| None);
+        settings.problem = Some("无法读取保存的下单模式，请在顶栏重新选择。".into());
+        settings
     }
 
     pub(super) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
@@ -138,12 +174,10 @@ impl Settings {
                 settings.api_key = key.trim().to_owned();
                 settings.secret = secret.trim().to_owned();
             }
-            _ => settings.problem = Some(format!("缺少 {key_name} 或 {secret_name}。")),
+            _ => settings.problem = Some(MISSING_KEYS.into()),
         }
-        if mode == Mode::Live && get("PLAYGROUND_LIVE_TRADING_CONFIRM").as_deref() != Some(LIVE_CONFIRMATION) {
-            settings.problem = Some(format!(
-                "实盘需要设置 PLAYGROUND_LIVE_TRADING_CONFIRM={LIVE_CONFIRMATION}。"
-            ));
+        if mode == Mode::Live && settings.problem.is_none() && get("PLAYGROUND_LIVE_TRADING_CONFIRM").as_deref() != Some(LIVE_CONFIRMATION) {
+            settings.problem = Some(LIVE_SWITCH_OFF.into());
         }
         settings
     }
@@ -151,6 +185,19 @@ impl Settings {
     pub(super) fn enabled(&self) -> bool {
         self.mode != Mode::Off && self.problem.is_none()
     }
+}
+
+/// 每个模式在 .env 里配好了没有：`{demo: {ready, problem}, live: {...}}`，顶栏和设置页用来决定能切到哪个模式。
+pub fn availability() -> Value {
+    availability_with(env_value)
+}
+
+pub(super) fn availability_with(get: impl Fn(&str) -> Option<String> + Copy) -> Value {
+    let check = |mode: Mode| {
+        let settings = Settings::for_mode_with(mode, get);
+        json!({"ready": settings.problem.is_none(), "problem": settings.problem})
+    };
+    json!({"demo": check(Mode::Demo), "live": check(Mode::Live)})
 }
 
 /// 交易保护规则（页面上可改）。模拟盘和实盘分开保存，模拟盘设的大上限不会带到实盘。

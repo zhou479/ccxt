@@ -7,7 +7,6 @@ mod config;
 mod health;
 mod history;
 mod holders;
-mod liquidation;
 mod markets;
 mod monitor;
 mod radar;
@@ -20,7 +19,6 @@ mod strategy;
 mod test_strategy;
 mod tokenomics;
 mod trading;
-mod volume;
 mod web;
 
 use std::io::Write;
@@ -48,7 +46,52 @@ fn main() -> store::Result<()> {
     if !loaded.is_empty() {
         eprintln!("已读取 {}。", loaded.join("、"));
     }
+    quiet_exchange_errors();
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())
+}
+
+/// ccxt 的 Rust 版用 `panic!("[错误类型] 信息")` 报交易所错误，调用处会接住并转成普通错误
+/// （比如「已经是逐仓」-4046）。默认的 panic 钩子仍会把每一次都打成一大段「thread panicked」刷屏，
+/// 这里只把这类已被处理的交易所错误静音；程序自己的 panic 照常打印。
+fn quiet_exchange_errors() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !is_exchange_error(info) {
+            default(info);
+        }
+    }));
+}
+
+fn is_exchange_error(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    let from_ccxt = info.location().is_some_and(|location| location.file().contains("ccxt-"));
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    from_ccxt && exchange_error_kind(message).is_some()
+}
+
+/// `[InvalidOrder] ...` → `InvalidOrder`：开头方括号里是错误类型名（只含字母）。
+fn exchange_error_kind(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix('[')?;
+    let (kind, _) = rest.split_once(']')?;
+    (!kind.is_empty() && kind.bytes().all(|byte| byte.is_ascii_alphabetic())).then_some(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exchange_error_kind;
+
+    #[test]
+    fn recognizes_ccxt_error_messages_only() {
+        assert_eq!(exchange_error_kind("[MarginModeAlreadySet] binanceusdm {\"code\":-4046}"), Some("MarginModeAlreadySet"));
+        assert_eq!(exchange_error_kind("[InvalidOrder] too small"), Some("InvalidOrder"));
+        assert_eq!(exchange_error_kind("index out of bounds"), None);
+        assert_eq!(exchange_error_kind("[] empty"), None);
+        assert_eq!(exchange_error_kind("[not an error] x"), None);
+    }
 }
 
 async fn run() -> store::Result<()> {
@@ -74,7 +117,7 @@ async fn run() -> store::Result<()> {
     };
     let health = Arc::new(health::Health::default());
     let binance = Arc::new(binance::Binance::new());
-    let notifier = Arc::new(notifications::Notifier::new(local_settings)?);
+    let notifier = Arc::new(notifications::Notifier::new()?);
     let store = local_settings
         .then(store::Store::open_default)
         .transpose()?
@@ -83,11 +126,9 @@ async fn run() -> store::Result<()> {
     let _instance = store.as_ref().map(|store| store.lock_instance()).transpose()?;
     // Order execution needs the local database and the token-protected routes.
     let trader = store.as_ref().map(|store| {
-        let settings = trading::Settings::load(&store.trading_account_path());
-        match &settings.problem {
-            Some(problem) => eprintln!("下单未开启：{problem}"),
-            None => eprintln!("下单模式：{:?}，单笔上限 {} USDT", settings.mode, settings.max_notional),
-        }
+        let path = store.trading_account_path();
+        let settings = trading::Settings::load(&path);
+        report_config(&settings, &notifier, trading::Settings::has_legacy_keys(&path));
         Arc::new(trading::Trader::new(
             settings,
             Arc::clone(store),
@@ -178,6 +219,31 @@ async fn run() -> store::Result<()> {
     }
     served?;
     Ok(())
+}
+
+/// 启动时检查 .env 里的交易所账号和钉钉配置，缺了或不对就在终端说清楚（页面顶栏和「设置」页也会显示）。
+fn report_config(settings: &trading::Settings, notifier: &notifications::Notifier, legacy_keys: bool) {
+    match &settings.problem {
+        Some(problem) => eprintln!("⚠ 下单未开启（{}）：{problem}", settings.mode.label()),
+        None if settings.mode == trading::Mode::Off => eprintln!("下单模式：关闭（在页面顶栏可以切换）"),
+        None => eprintln!("下单模式：{}，单笔上限 {} USDT", settings.mode.label(), settings.max_notional),
+    }
+    let modes = trading::availability();
+    for (key, mode) in [("demo", trading::Mode::Demo), ("live", trading::Mode::Live)] {
+        if modes[key]["ready"] == true {
+            eprintln!("  {}：已配置", mode.label());
+        } else {
+            eprintln!("  {}：没配置（.env 里要填 {}）", mode.label(), trading::env_names(mode));
+        }
+    }
+    match notifier.status() {
+        "ready" => eprintln!("钉钉推送：已配置"),
+        "unconfigured" => eprintln!("⚠ 钉钉推送：没配置，告警不会推送（.env 里填 DINGTALK_WEBHOOK_URL 和 DINGTALK_WEBHOOK_SECRET）"),
+        _ => eprintln!("⚠ 钉钉推送：DINGTALK_WEBHOOK_URL 格式不对，应为 https://oapi.dingtalk.com/robot/send?access_token=…"),
+    }
+    if legacy_keys {
+        eprintln!("⚠ 账号设置文件里还存着旧版本网页上填的密钥，已经不再使用（密钥只从 .env 读），下次在顶栏切换模式时会自动清掉。");
+    }
 }
 
 fn now_ms() -> i64 {

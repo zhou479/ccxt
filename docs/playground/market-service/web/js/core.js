@@ -76,7 +76,7 @@ function headers(json) {
 
 function explain(status, body, fallback) {
   const message = (body && typeof body === "object" && typeof body.error === "string") ? body.error : fallback;
-  return status === 401 || status === 403 ? `${message} 可以刷新页面，或点右上角「令牌」重新填写。` : message;
+  return status === 401 || status === 403 ? `${message} 可以刷新页面，或点右上角「模式」重新填写令牌。` : message;
 }
 
 /** 读接口：出错抛异常（带可以直接显示的中文说明）。 */

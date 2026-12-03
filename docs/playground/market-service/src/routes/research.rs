@@ -2,26 +2,6 @@
 
 use super::*;
 
-#[derive(Deserialize)]
-pub(super) struct SignalQuery {
-    pub(super) source: Option<String>,
-}
-
-pub(super) async fn signal_samples(State(state): State<Service>, Query(query): Query<SignalQuery>) -> Response {
-    let Some(signals) = state.signals else {
-        return no_store(error(StatusCode::FORBIDDEN, "信号统计仅在本地设置模式下可用。"));
-    };
-    let source = match query.source.as_deref() {
-        None | Some("live") => "live",
-        Some("scan") => "scan",
-        Some(_) => return no_store(error(StatusCode::BAD_REQUEST, "样本来源只能是 live 或 scan。")),
-    };
-    match signals.snapshot(source).await {
-        Ok(snapshot) => no_store(Json(snapshot).into_response()),
-        Err(message) => no_store(error(StatusCode::SERVICE_UNAVAILABLE, &message)),
-    }
-}
-
 pub(super) async fn signal_scan(
     State(state): State<Service>,
     headers: HeaderMap,

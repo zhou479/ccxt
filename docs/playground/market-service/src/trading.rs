@@ -143,47 +143,34 @@ impl Trader {
         tokio::time::timeout(timeout, self.operations.lock()).await.is_ok()
     }
 
-    pub async fn change_account(&self, change: AccountChange) -> TradeResult<()> {
+    /// 顶栏切换下单模式（关闭 / 模拟盘 / 实盘）。密钥从 .env 读，只保存模式本身。
+    /// 切到实盘要手输「实盘」；有进行中的交易时不能切换。
+    pub async fn change_mode(&self, change: ModeChange) -> TradeResult<()> {
         let _operation = self.begin_operation().await?;
         let mut account = self.account.write().await;
-        let config = match change {
-            AccountChange::Login { mut config } => {
-                if account.settings.enabled() {
-                    return Err("已登录币安账号，请先登出再登录其他账号。".into());
-                }
-                if config.mode == Mode::Off {
-                    return Err("登录时请选择模拟盘或实盘。".into());
-                }
-                config.api_key = config.api_key.trim().to_owned();
-                config.secret = config.secret.trim().to_owned();
-                if config.api_key.len() > 256 || config.secret.len() > 256 {
-                    return Err("API Key 或 Secret 格式无效。".into());
-                }
-                config
-            }
-            AccountChange::Logout { account_revision } => {
-                if Uuid::parse_str(&account_revision).ok() != Some(account.revision) {
-                    return Err("币安账号状态已变化，请刷新后重试。".into());
-                }
-                AccountConfig {
-                    mode: Mode::Off, api_key: String::new(), secret: String::new(), confirm_live: false,
-                }
-            }
-        };
-        let settings = Settings::from_account(&config).with_saved_limits(&SavedLimits::load(&self.store.trading_limits_path()));
+        if Uuid::parse_str(&change.account_revision).ok() != Some(account.revision) {
+            return Err("交易模式已经变了，请刷新后重试。".into());
+        }
+        if change.mode == account.settings.mode && account.settings.problem.is_none() {
+            return Ok(());
+        }
+        if change.mode == Mode::Live && change.confirm.as_deref().map(str::trim) != Some(LIVE_SWITCH_CONFIRM) {
+            return Err(format!("切换到实盘要输入「{LIVE_SWITCH_CONFIRM}」确认。"));
+        }
+        let settings = Settings::for_mode(change.mode).with_saved_limits(&SavedLimits::load(&self.store.trading_limits_path()));
         if let Some(problem) = &settings.problem {
-            return Err(problem.clone());
+            return Err(format!("{}还没配置好：{problem}填写后重启服务。", change.mode.label()));
         }
         if !self.store.active_trades().map_err(|_| "无法读取进行中的交易。")?.is_empty() {
-            return Err("还有进行中的策略交易，结束后才能登录或登出币安账号。".into());
+            return Err("还有进行中的交易，结束后才能切换模式。".into());
         }
         let next = Account::new(settings);
         if let Some(exchange) = &next.exchange {
             let mut core = exchange.lock().await;
             require_hedge_mode(&mut core).await?;
         }
-        crate::store::write_private_json(&self.store.trading_account_path(), &config)
-            .map_err(|_| "无法保存币安账号设置。")?;
+        crate::store::write_private_json(&self.store.trading_account_path(), &SavedMode { mode: change.mode })
+            .map_err(|_| "无法保存下单模式。")?;
         *account = next;
         self.invalidate_balance().await;
         Ok(())
@@ -197,7 +184,7 @@ impl Trader {
         let mut account = self.account.write().await;
         let mode = account.settings.mode;
         if mode == Mode::Off || !account.settings.enabled() {
-            return Err("先在「设置」里登录币安账号，再改交易保护规则。".into());
+            return Err("先在顶栏选择模拟盘或实盘（密钥在 .env 里配置），再改交易保护规则。".into());
         }
         let loosened = limits.loosened(&account.settings.limits());
         if !loosened.is_empty() && !confirmed {
@@ -226,6 +213,7 @@ impl Trader {
             "accountRevision": account.revision.to_string(),
             "enabled": settings.enabled(),
             "problem": settings.problem,
+            "modes": availability(),
             "limits": {
                 "maxNotional": settings.max_notional,
                 "maxOpenTrades": settings.max_open_trades,
@@ -564,7 +552,7 @@ mod tests {
         assert!(!settings(&[]).enabled());
         let demo = settings(&[("PLAYGROUND_TRADING_MODE", "demo")]);
         assert_eq!(demo.mode, Mode::Demo);
-        assert!(demo.problem.as_deref().unwrap().contains("BINANCE_DEMO_API_KEY"));
+        assert_eq!(demo.problem.as_deref(), Some(MISSING_KEYS));
         let ready = settings(&[
             ("PLAYGROUND_TRADING_MODE", "demo"),
             ("BINANCE_DEMO_API_KEY", "k"),
@@ -581,7 +569,7 @@ mod tests {
             ("BINANCE_API_KEY", "k"),
             ("BINANCE_API_SECRET", "s"),
         ];
-        assert!(settings(&keys).problem.unwrap().contains(LIVE_CONFIRMATION));
+        assert_eq!(settings(&keys).problem.as_deref(), Some(LIVE_SWITCH_OFF));
         let mut confirmed = keys.to_vec();
         confirmed.push(("PLAYGROUND_LIVE_TRADING_CONFIRM", LIVE_CONFIRMATION));
         let live = settings(&confirmed);
@@ -646,7 +634,7 @@ mod tests {
     }
 
     fn notifier() -> Arc<Notifier> {
-        Arc::new(Notifier::new(false).unwrap())
+        Arc::new(Notifier::new().unwrap())
     }
 
     #[tokio::test]
@@ -795,57 +783,60 @@ mod tests {
     }
 
     #[test]
-    fn page_configuration_requires_specific_keys_and_live_confirmation() {
-        let config = |value| serde_json::from_value::<AccountConfig>(value).unwrap();
-        let live = config(json!({"mode":"live","apiKey":"key","secret":"secret"}));
-        assert!(!Settings::from_account(&live).enabled());
-        let demo = config(json!({"mode":"demo","apiKey":"key","secret":"secret"}));
-        assert!(Settings::from_account(&demo).enabled());
-        let missing = config(json!({"mode":"demo","apiKey":"key"}));
-        assert!(!Settings::from_account(&missing).enabled());
+    fn availability_reports_which_modes_have_keys_in_env() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |key: &str| {
+            pairs.iter().find(|(name, _)| *name == key).map(|(_, value)| value.to_string())
+        };
+        let none = availability_with(env(&[]));
+        assert_eq!(none["demo"]["ready"], false);
+        assert_eq!(none["demo"]["problem"], MISSING_KEYS);
+        // 页面上看到的原因不带 .env 变量名。
+        assert!(!none.to_string().contains("BINANCE_"));
+        let demo = availability_with(env(&[("BINANCE_DEMO_API_KEY", "k"), ("BINANCE_DEMO_API_SECRET", "s")]));
+        assert_eq!(demo["demo"]["ready"], true);
+        assert_eq!(demo["live"]["ready"], false);
+        // 实盘密钥齐了也要总开关。
+        let live = availability_with(env(&[("BINANCE_API_KEY", "k"), ("BINANCE_API_SECRET", "s")]));
+        assert_eq!(live["live"]["problem"], LIVE_SWITCH_OFF);
+        // 保存的模式会覆盖 PLAYGROUND_TRADING_MODE。
+        let off = Settings::for_mode_with(Mode::Off, env(&[("PLAYGROUND_TRADING_MODE", "demo")]));
+        assert_eq!(off.mode, Mode::Off);
+        assert!(off.problem.is_none());
     }
 
     #[tokio::test]
-    async fn a_logged_in_account_rejects_reconfiguration_and_stale_logout() {
-        let settings = settings(&[
-            ("PLAYGROUND_TRADING_MODE", "demo"),
-            ("BINANCE_DEMO_API_KEY", "fixture-key"),
-            ("BINANCE_DEMO_API_SECRET", "fixture-secret"),
-        ]);
-        let trader = Trader::new(settings, Arc::new(Store::open_memory().unwrap()), Arc::new(Binance::new()), notifier());
-        for mode in ["demo", "live"] {
-            let login = serde_json::from_value(json!({
-                "action": "login", "mode": mode, "apiKey": "new-key", "secret": "new-secret", "confirmLive": true,
-            })).unwrap();
-            assert!(trader.change_account(login).await.unwrap_err().contains("请先登出"));
-        }
-        let logout = AccountChange::Logout { account_revision: Uuid::new_v4().to_string() };
-        assert!(trader.change_account(logout).await.unwrap_err().contains("状态已变化"));
-        assert_eq!(trader.account.read().await.settings.api_key, "fixture-key");
+    async fn switching_modes_needs_a_fresh_revision_and_typed_confirmation_for_live() {
+        let trader = Trader::new(settings(&[]), Arc::new(Store::open_memory().unwrap()), Arc::new(Binance::new()), notifier());
+        let stale = ModeChange { mode: Mode::Demo, account_revision: Uuid::new_v4().to_string(), confirm: None };
+        assert!(trader.change_mode(stale).await.unwrap_err().contains("刷新"));
+        let revision = trader.account.read().await.revision.to_string();
+        let live = ModeChange { mode: Mode::Live, account_revision: revision.clone(), confirm: Some("yes".into()) };
+        assert!(trader.change_mode(live).await.unwrap_err().contains("实盘"));
+        // 已经是关闭状态，再选关闭什么都不做。
+        trader.change_mode(ModeChange { mode: Mode::Off, account_revision: revision, confirm: None }).await.unwrap();
     }
 
     #[tokio::test]
-    async fn logout_clears_persisted_credentials_and_keeps_trading_off_after_restart() {
-        let directory = std::env::temp_dir().join(format!("playground-logout-{}", Uuid::new_v4()));
+    async fn switching_modes_saves_only_the_mode_and_drops_legacy_keys() {
+        let directory = std::env::temp_dir().join(format!("playground-mode-{}", Uuid::new_v4()));
         let database = directory.join("monitor.sqlite");
         let store = Arc::new(Store::open(&database).unwrap());
         let path = store.trading_account_path();
-        crate::store::write_private_json(&path, &json!({
-            "mode": "demo", "apiKey": "fixture-key", "secret": "fixture-secret",
-        })).unwrap();
-        let trader = Trader::new(Settings::load(&path), store, Arc::new(Binance::new()), notifier());
+        crate::store::write_private_json(&path, &json!({"mode": "demo", "apiKey": "fixture-key", "secret": "fixture-secret"})).unwrap();
+        assert!(Settings::has_legacy_keys(&path));
+        // 旧文件里的密钥不再使用：密钥只从 .env 读。
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.mode, Mode::Demo);
+        assert_ne!(loaded.api_key, "fixture-key");
+        let trader = Trader::new(loaded, store, Arc::new(Binance::new()), notifier());
         let revision = trader.account.read().await.revision.to_string();
-        trader.change_account(AccountChange::Logout {
-            account_revision: revision,
-        }).await.unwrap();
+        trader.change_mode(ModeChange { mode: Mode::Off, account_revision: revision, confirm: None }).await.unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["mode"], "off");
-        assert!(saved.get("apiKey").is_none() && saved.get("secret").is_none());
+        assert_eq!(saved, json!({"mode": "off"}));
+        assert!(!Settings::has_legacy_keys(&path));
         assert!(!Settings::load(&path).enabled());
         drop(trader);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(database).unwrap();
-        std::fs::remove_dir(directory).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]

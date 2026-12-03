@@ -1,14 +1,15 @@
-// 「设置」页签：币安账号（模拟盘 / 实盘）、钉钉推送、测试下单和后台服务状态。
+// 「设置」页签：账号与推送的配置状态（密钥和钉钉都在 .env 里，这里只读，不显示变量名）、交易保护规则、测试下单和后台服务状态。
 // 表单骨架只画一次，定时刷新只更新各区块里的状态，不会冲掉正在输入的内容。
-// 密钥只发给本机服务保存，页面不回显、不存浏览器；测试下单和策略下单走同一套检查：先预览、再确认，实盘手输币种名。
+// 页面上不填、不保存任何密钥；切换模拟盘 / 实盘在顶栏「模式」。测试下单和策略下单走同一套检查：先预览、再确认，实盘手输币种名。
 
 import { amount, ago, emptyState, fixed, html, percent, sectionHead, toHtml, when } from "../util.js";
 import { $, delegate, latest } from "../core.js";
+import { limitsSkeleton, mountLimits, updateLimits } from "./limits.js";
 
-const MODE = { off: "未登录", demo: "模拟盘", live: "实盘" };
+const MODE = { off: "关闭下单", demo: "模拟盘", live: "实盘" };
 const DINGTALK = {
-  ready: ["已开启", "up"], paused: ["已暂停", "warn"], unconfigured: ["还没设置", "missing"],
-  invalid: ["地址或签名无效", "down"], "config-unavailable": ["配置文件读不出来", "down"],
+  ready: ["已配置", "up"], unconfigured: ["没配置", "missing"],
+  invalid: ["Webhook 格式不对", "down"],
   "rate-limited": ["发得太频繁，稍后再试", "warn"], failed: ["钉钉没收到，检查机器人设置", "down"], sent: ["已发送", "up"],
 };
 
@@ -16,93 +17,70 @@ const state = { trading: null, dingtalk: null, plan: null, request: null, confir
 
 function skeleton() {
   return html`
-    ${sectionHead({ eyebrow: "settings · 设置", title: "设置", description: "币安账号、钉钉推送和测试下单。密钥只保存在本机服务里，页面不会再显示出来。" })}
+    ${sectionHead({ eyebrow: "settings · 设置", title: "设置", description: "账号与推送的状态、交易保护规则和测试下单。密钥和钉钉在 .env 里配置，改完重启服务；切换模拟盘 / 实盘在顶栏「模式」。" })}
     <div class="card">
-      <h2 class="card-title">币安账号</h2>
+      <h2 class="card-title">账号与推送</h2>
       <div id="set-account"></div>
-      <form class="form" id="account-form" autocomplete="off">
-        <div class="form-grid">
-          <label for="account-mode">账户</label>
-          <select id="account-mode" name="mode"><option value="demo">模拟盘（demo-fapi，假钱）</option><option value="live">实盘（真实资金）</option></select>
-          <label for="account-key">API Key</label><input id="account-key" name="apiKey" type="password" autocomplete="off" spellcheck="false">
-          <label for="account-secret">API Secret</label><input id="account-secret" name="secret" type="password" autocomplete="off" spellcheck="false">
-          <span id="account-live-label" hidden>实盘确认</span>
-          <label class="check" id="account-live" hidden><input type="checkbox" name="confirmLive"> 我知道这会用真实资金下单</label>
-        </div>
-        <p class="muted">只需要「读取」和「合约交易」权限，不要开提现；最好绑定本机 IP。登录时会先用这把钥匙读一次账户，读不到就不保存。</p>
-        <div class="controls"><button type="submit" class="btn primary">登录</button><span class="muted" id="account-message" role="status"></span></div>
+      <form class="controls" id="dingtalk-test" autocomplete="off">
+        <input name="text" maxlength="500" class="grow-input" placeholder="钉钉测试内容（可不填）" aria-label="钉钉测试内容">
+        <button type="submit" class="btn small">发一条钉钉测试</button>
+        <span class="muted" id="dingtalk-message" role="status"></span>
       </form>
     </div>
-    <div class="card">
-      <h2 class="card-title">钉钉推送</h2>
-      <div id="set-dingtalk"></div>
-      <form class="form" id="dingtalk-form" autocomplete="off">
-        <div class="form-grid">
-          <label for="dingtalk-webhook">机器人 Webhook</label><input id="dingtalk-webhook" name="webhook" type="password" placeholder="https://oapi.dingtalk.com/robot/send?access_token=…" spellcheck="false">
-          <label for="dingtalk-secret">加签密钥</label><input id="dingtalk-secret" name="secret" type="password" placeholder="SEC…" spellcheck="false">
-        </div>
-        <div class="controls"><button type="submit" class="btn primary">保存</button><span class="muted" id="dingtalk-message" role="status"></span></div>
-      </form>
-      <form class="form" id="dingtalk-test" autocomplete="off">
-        <div class="controls">
-          <input name="text" maxlength="500" placeholder="测试内容（可不填）" aria-label="测试内容">
-          <button type="submit" class="btn small">发一条测试</button>
-        </div>
-      </form>
-    </div>
+    ${limitsSkeleton()}
     <div class="card">
       <h2 class="card-title">测试下单 <span class="muted">手动指定方向，检查和策略下单完全一样</span></h2>
       <div id="set-order"></div>
       <form class="form" id="order-form" autocomplete="off">
-        <div class="form-grid">
-          <label for="order-symbol">交易对</label><input id="order-symbol" name="symbol" value="DOGEUSDT" spellcheck="false">
-          <label for="order-direction">方向</label><select id="order-direction" name="direction"><option value="long">做多</option><option value="short">做空</option></select>
-          <label for="order-notional">金额（USDT，名义价值）</label><input id="order-notional" name="notional" type="number" min="1" step="any" value="20">
-          <label for="order-leverage">杠杆</label><input id="order-leverage" name="leverage" type="number" min="1" step="1" value="2">
-          <label for="order-stop">止损 %</label><input id="order-stop" name="stopLossPercent" type="number" min="0.1" step="any" value="1">
-          <label for="order-take">止盈 %</label><input id="order-take" name="takeProfitPercent" type="number" min="0.1" step="any" value="1">
-          <label for="order-hold">最长持仓（分钟）</label><input id="order-hold" name="holdMinutes" type="number" min="1" step="1" value="5">
+        <div class="inline-fields">
+          <label>交易对 <input name="symbol" class="mid" value="DOGEUSDT" spellcheck="false" aria-label="交易对"></label>
+          <label>方向 <select name="direction" aria-label="方向"><option value="long">做多</option><option value="short">做空</option></select></label>
+          <label>金额 <input name="notional" class="mini" type="number" min="1" step="any" value="20" aria-label="金额（USDT，名义价值）"> USDT</label>
+          <label>杠杆 <input name="leverage" class="mini" type="number" min="1" step="1" value="2" aria-label="杠杆"> 倍</label>
+          <label>止损 <input name="stopLossPercent" class="mini" type="number" min="0.1" step="any" value="1" aria-label="止损 %"> %</label>
+          <label>止盈 <input name="takeProfitPercent" class="mini" type="number" min="0.1" step="any" value="1" aria-label="止盈 %"> %</label>
+          <label>最长持仓 <input name="holdMinutes" class="mini" type="number" min="1" step="1" value="5" aria-label="最长持仓（分钟）"> 分钟</label>
+          <button type="submit" class="btn small" id="order-preview">预览</button>
         </div>
-        <div class="controls"><button type="submit" class="btn" id="order-preview">预览</button></div>
       </form>
       <div id="set-order-plan" role="status"></div>
     </div>
     <div id="set-system"></div>`;
 }
 
+function readyTag(ready) {
+  return ready ? html`<span class="tag up">已配置</span>` : html`<span class="tag missing">没配置</span>`;
+}
+
 function accountView() {
   const status = state.trading;
   if (!status) return html`<p class="muted">正在读取…</p>`;
   const balance = status.balance;
-  return html`<div class="controls">
-      <span class="badge ${status.mode}">${MODE[status.mode] ?? status.mode}</span>
-      ${status.enabled ? html`<span class="tag up">已连接</span>` : html`<span class="tag missing">未就绪</span>`}
-      ${balance?.available !== undefined ? html`<span class="muted">可用 ${fixed(balance.available, 2)} USDT</span>` : ""}
-      ${balance?.error ? html`<span class="tag down" title="${balance.error}">余额读取失败</span>` : ""}
-      <span class="grow"></span>
-      ${status.mode !== "off" ? html`<button type="button" class="btn small" data-action="logout">退出登录</button>` : ""}
+  const modes = status.modes ?? {};
+  const [dingLabel, dingTone] = DINGTALK[state.dingtalk] ?? [state.dingtalk ?? "正在读取", ""];
+  return html`<div class="config-list">
+      <span class="muted">当前模式</span>
+      <span><span class="badge ${status.mode}">${MODE[status.mode] ?? status.mode}</span>
+        ${status.mode === "off" ? "" : status.enabled ? html`<span class="tag up">已连接</span>` : html`<span class="tag missing">未就绪</span>`}</span>
+      <span class="muted">${balance?.available !== undefined ? `可用 ${fixed(balance.available, 2)} USDT · ` : ""}在顶栏「模式」切换</span>
+      <span class="muted">模拟盘</span><span>${readyTag(modes.demo?.ready)}</span><span class="muted">${modes.demo?.ready ? "" : modes.demo?.problem ?? ""}</span>
+      <span class="muted">实盘</span><span>${readyTag(modes.live?.ready)}</span><span class="muted">${modes.live?.ready ? "" : modes.live?.problem ?? ""}</span>
+      <span class="muted">钉钉推送</span><span><span class="tag ${dingTone}">${dingLabel}</span></span>
+      <span class="muted">${state.dingtalk === "ready" ? "推不推送由「异动」页的钉钉开关决定" : "没配置时告警只在页面上显示"}</span>
     </div>
-    ${status.problem ? html`<div class="notice warn">${status.problem}</div>` : ""}
-    ${status.mode === "live" ? html`<div class="notice error">现在是实盘：下单用的是真实资金，平仓和一键全平都要手输确认词。</div>` : ""}`;
-}
-
-function dingtalkView() {
-  const [label, tone] = DINGTALK[state.dingtalk] ?? [state.dingtalk ?? "正在读取", ""];
-  const configured = state.dingtalk === "ready" || state.dingtalk === "paused";
-  return html`<div class="controls">
-    <span class="tag ${tone}">${label}</span>
-    ${configured ? html`<button type="button" class="btn small" data-action="dingtalk-toggle">${state.dingtalk === "paused" ? "恢复推送" : "暂停推送"}</button>` : ""}
-    <span class="muted">异动告警、开平仓和交易保护都推到这里；同一件事 30 分钟内只推一次，每分钟最多 20 条。</span>
-  </div>`;
+    ${balance?.error ? html`<div class="notice warn">余额读取失败：${balance.error}</div>` : ""}
+    ${status.problem && status.mode !== "off" ? html`<div class="notice warn">${MODE[status.mode]}没配置好：${status.problem}</div>` : ""}
+    ${status.mode === "live" ? html`<div class="notice error">现在是实盘：下单用的是真实资金，平仓和一键全平都要手输确认词。</div>` : ""}
+    <p class="muted">币安 API 只开「读取」和「合约交易」权限，不要开提现，最好绑定本机 IP。缺哪些配置，启动时终端里会写明。</p>`;
 }
 
 function orderStatusView() {
   const status = state.trading;
   if (!status) return "";
-  if (!status.enabled) return html`<div class="notice warn">先在上面登录币安账号。</div>`;
+  if (!status.enabled) return html`<div class="notice warn">先在顶栏「模式」选择模拟盘或实盘（密钥在 .env 里配置）。</div>`;
   const limits = status.limits;
   return html`<p class="muted">${MODE[status.mode]} · 单笔不超过 ${amount(limits.maxNotional)} USDT · 杠杆不超过 ${limits.maxLeverage} 倍 ·
-    同时最多 ${limits.maxOpenTrades} 笔 · 价格保护 ${fixed(limits.maxSlippagePercent, 2)}%（在「策略」页改）</p>`;
+    同时最多 ${limits.maxOpenTrades} 笔 · 价格保护 ${fixed(limits.maxSlippagePercent, 2)}%（在上面的交易保护规则里改）</p>`;
 }
 
 function planView() {
@@ -150,7 +128,7 @@ function systemView(health, error) {
           <div class="stat-note">碰到限频会暂停请求，避免被封 IP</div></div>
         <div class="stat"><div class="stat-label">异动监控</div>
           <div class="stat-value">${health.monitor?.enabled ? (health.monitor.worker === "connected" ? "运行中" : health.monitor.worker) : "已停止"}</div>
-          <div class="stat-note">在「策略」页启停</div></div>
+          <div class="stat-note">在「异动」页启停</div></div>
       </div>
       ${(health.problems ?? []).length ? html`<div class="notice warn">${health.problems.join("；")}</div>` : ""}
       <div class="table-wrap"><table>
@@ -168,7 +146,6 @@ function systemView(health, error) {
 /** 定时刷新只画状态区块（plan=false），确认框只在操作时重画，不会打断正在输入的确认词。 */
 function paint(ctx, plan = true) {
   ctx.setHtmlIfChanged($("set-account"), accountView());
-  ctx.setHtmlIfChanged($("set-dingtalk"), dingtalkView());
   ctx.setHtmlIfChanged($("set-order"), orderStatusView());
   if (plan) ctx.setHtmlIfChanged($("set-order-plan"), planView());
 }
@@ -190,8 +167,11 @@ async function loadTrading(ctx) {
 }
 
 async function loadDingtalk(ctx) {
-  const result = await ctx.api("/api/strategy-notifications", "GET");
-  state.dingtalk = result.body?.status ?? "config-unavailable";
+  try {
+    state.dingtalk = (await ctx.getJson("/api/strategy-notifications")).status;
+  } catch {
+    state.dingtalk = null;
+  }
 }
 
 function invalidatePlan(ctx) {
@@ -207,49 +187,7 @@ export default {
   refreshMs: 10_000,
   mount(root, ctx) {
     root.innerHTML = toHtml(skeleton());
-    const liveToggle = () => {
-      const live = $("account-mode").value === "live";
-      $("account-live").hidden = !live;
-      $("account-live-label").hidden = !live;
-    };
-    $("account-mode").addEventListener("change", liveToggle);
-    liveToggle();
-
-    $("account-form").addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const form = event.currentTarget;
-      const values = formValues(form);
-      if (!values.apiKey.trim() || !values.secret.trim()) return say("account-message", "请填写 API Key 和 Secret。");
-      if (values.mode === "live" && !values.confirmLive) return say("account-message", "实盘需要勾选确认。");
-      say("account-message", "正在验证…");
-      const result = await ctx.api("/api/trading/account", "PUT", {
-        action: "login", mode: values.mode, apiKey: values.apiKey.trim(), secret: values.secret.trim(), confirmLive: Boolean(values.confirmLive),
-      });
-      if (result.ok) {
-        form.reset();
-        liveToggle();
-        state.trading = result.body;
-        say("account-message", `已登录${MODE[result.body.mode] ?? ""}。`);
-        invalidatePlan(ctx);
-        paint(ctx);
-      } else say("account-message", result.error);
-    });
-
-    $("dingtalk-form").addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const form = event.currentTarget;
-      const values = formValues(form);
-      if (!values.webhook.trim() || !values.secret.trim()) return say("dingtalk-message", "请填写 Webhook 和加签密钥。");
-      const result = await ctx.api("/api/strategy-notifications", "PUT", { webhook: values.webhook.trim(), secret: values.secret.trim() });
-      // 保存失败时原来的设置不变，状态标签也不跟着变。
-      if (result.ok) {
-        state.dingtalk = result.body.status;
-        form.reset();
-      }
-      say("dingtalk-message", result.ok ? "已保存，可以发一条测试看看。" : (DINGTALK[result.body?.status]?.[0] ?? result.error));
-      paint(ctx);
-    });
-
+    mountLimits(ctx, async () => { await loadTrading(ctx); updateLimits(ctx, state.trading); paint(ctx, false); });
     $("dingtalk-test").addEventListener("submit", async (event) => {
       event.preventDefault();
       const result = await ctx.api("/api/strategy-notifications", "POST", { kind: "test", text: formValues(event.currentTarget).text ?? "" });
@@ -316,24 +254,14 @@ export default {
       else error = caught instanceof Error ? caught.message : "读取失败";
     }
     if (!ticket.current()) return;
+    updateLimits(ctx, state.trading);
     paint(ctx, false);
     ctx.setHtmlIfChanged($("set-system"), systemView(health, error));
   },
 };
 
 async function act(action, ctx) {
-  if (action === "logout") {
-    const result = await ctx.api("/api/trading/account", "PUT", { action: "logout", accountRevision: state.trading?.accountRevision });
-    if (result.ok) state.trading = result.body;
-    say("account-message", result.ok ? "已退出登录，本机保存的密钥已删除。" : result.error);
-    invalidatePlan(ctx);
-    paint(ctx);
-  } else if (action === "dingtalk-toggle") {
-    const result = await ctx.api("/api/strategy-notifications", "PUT", { enabled: state.dingtalk === "paused" });
-    state.dingtalk = result.body?.status ?? state.dingtalk;
-    say("dingtalk-message", result.ok ? "" : (DINGTALK[result.body?.status]?.[0] ?? result.error));
-    paint(ctx);
-  } else if (action === "unlock") {
+  if (action === "unlock") {
     state.locked = false;
     state.message = "";
     paint(ctx);
