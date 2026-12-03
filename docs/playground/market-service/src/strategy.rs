@@ -34,6 +34,27 @@ impl Rule {
             && (MIN_TURNOVER_MULTIPLE..=MAX_TURNOVER_MULTIPLE).contains(&self.turnover_multiple)
     }
 
+    /// 这次异动按这条规则会不会告警。`Some(true/false)`；成交额倍数不知道时为 None。
+    fn would_alert(self, spike: &serde_json::Value) -> Option<bool> {
+        let change = spike["change"].as_f64()?;
+        let price_hit = if change > 0.0 { self.up.is_some_and(|up| change >= up) } else { self.down.is_some_and(|down| change <= down) };
+        if !price_hit {
+            return Some(false);
+        }
+        let multiple = spike["volume"]["multiple"].as_f64()?;
+        Some(multiple >= self.turnover_multiple)
+    }
+
+    /// 和 `current` 比，有没有哪一项放宽了（门槛更低、多开了一个方向、成交额倍数更低）。
+    fn looser_than(self, current: Rule) -> bool {
+        let looser_side = |draft: Option<f64>, now: Option<f64>| match (draft, now) {
+            (Some(draft), Some(now)) => draft.abs() < now.abs(),
+            (Some(_), None) => true,
+            _ => false,
+        };
+        looser_side(self.up, current.up) || looser_side(self.down, current.down) || self.turnover_multiple < current.turnover_multiple
+    }
+
     pub fn restore_saved(mut self) -> Self {
         self.up = self.up.map(|up| up.clamp(MIN_PERCENT, MAX_PERCENT));
         self.down = self.down.map(|down| down.clamp(-MAX_PERCENT, -MIN_PERCENT));
@@ -365,5 +386,66 @@ mod tests {
         assert_eq!(Volume::new(None, Some(15.25)).multiple, None);
         minutes[0] = None;
         assert_eq!(turnover_baseline(&minutes, 30), None);
+    }
+}
+
+/// 规则预估：拿最近记下的异动，数一数按草稿规则和按现在的规则各会告警几次。
+///
+/// 记录里只有按现在的规则（同一个时间窗口）发现的异动，所以：时间窗口改了就没法估；
+/// 规则放宽后实际会更多，这里只是下限。只数每轮的第一档（1 级），升级不重复算。
+pub fn preview(spikes: &[serde_json::Value], current: Rule, draft: Rule) -> serde_json::Value {
+    use serde_json::json;
+    let first_level: Vec<&serde_json::Value> = spikes.iter().filter(|spike| spike["level"].as_u64().unwrap_or(1) <= 1).collect();
+    if draft.seconds != current.seconds {
+        return json!({
+            "comparable": false, "considered": first_level.len(), "matched": null, "current": null, "unknown": 0,
+            "lowerBound": false,
+            "note": format!("时间窗口从 {} 秒改成了 {} 秒，记录里没有这个窗口的异动，没法预估。", current.seconds, draft.seconds),
+        });
+    }
+    let count = |rule: Rule| first_level.iter().filter(|spike| rule.would_alert(spike) == Some(true)).count();
+    let unknown = first_level.iter().filter(|spike| draft.would_alert(spike).is_none()).count();
+    let lower_bound = draft.looser_than(current);
+    let mut notes = Vec::new();
+    if lower_bound {
+        notes.push("规则放宽了：记录里只有按现在规则发现的异动，实际告警会比这里多，这里是下限。".to_owned());
+    }
+    if unknown > 0 {
+        notes.push(format!("有 {unknown} 次异动当时没查到成交额，没算进去。"));
+    }
+    json!({
+        "comparable": true, "considered": first_level.len(), "matched": count(draft), "current": count(current),
+        "unknown": unknown, "lowerBound": lower_bound, "note": notes.join(" "),
+    })
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rule(up: Option<f64>, down: Option<f64>, multiple: f64) -> Rule {
+        Rule { enabled: true, notify: false, up, down, seconds: 30, turnover_multiple: multiple }
+    }
+
+    #[test]
+    fn the_draft_rule_is_counted_against_recorded_spikes() {
+        let spike = |change: f64, multiple: Option<f64>, level: u64| json!({"change": change, "level": level, "volume": {"multiple": multiple}});
+        let spikes = vec![spike(6.0, Some(4.0), 1), spike(3.0, Some(10.0), 1), spike(-5.5, Some(2.5), 1), spike(8.0, Some(9.0), 2), spike(4.0, None, 1)];
+        let current = rule(Some(3.0), Some(-5.0), 2.0);
+        // 收紧：涨 5%、倍数 3 → 只有第一条。
+        let tight = preview(&spikes, current, rule(Some(5.0), None, 3.0));
+        assert_eq!((tight["matched"].as_u64(), tight["current"].as_u64(), tight["lowerBound"].as_bool()), (Some(1), Some(3), Some(false)));
+        assert_eq!(tight["considered"], 4);
+        // 涨幅本来就够不上的，不算「成交额未知」。
+        assert_eq!(tight["unknown"], 0);
+        // 放宽：结果是下限；涨 4% 那次够得上，但当时没查到成交额。
+        let loose = preview(&spikes, current, rule(Some(2.0), Some(-5.0), 2.0));
+        assert_eq!((loose["lowerBound"].as_bool(), loose["unknown"].as_u64()), (Some(true), Some(1)));
+        assert!(loose["note"].as_str().unwrap().contains("没查到成交额"));
+        // 改了时间窗口：没法估。
+        let mut other = current;
+        other.seconds = 60;
+        assert_eq!(preview(&spikes, current, other)["comparable"], false);
     }
 }

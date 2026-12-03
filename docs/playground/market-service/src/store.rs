@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 
 use crate::strategy::{Rule, MARKET_SPIKE_NAME};
 
+/// 告警确认后，钉钉推送最多等这么久，让体检结果一起发出；体检先完成就马上发。
+const CHECKUP_WAIT_MS: i64 = 20_000;
 const ACTIVE: &str = "json_extract(watch, '$.status') IN ('starting', 'watching')";
 const VISIBLE: &str = "json_extract(watch, '$.deleted') IS NULL";
 const STRATEGY: &str = "market-spike";
@@ -106,9 +108,23 @@ impl Store {
         self.1.with_extension("binance-account.json")
     }
 
-    /// 最近一次资金费率检验的结果，服务重启后读回。
-    pub fn study_path(&self) -> PathBuf {
-        self.1.with_extension("study-funding.json")
+    /// 锁住这份数据：同一份数据同时只能有一个服务实例在用，防止两个实例用同一个账号重复下单。
+    /// 返回的文件要一直留着，进程退出时锁自动释放。
+    pub fn lock_instance(&self) -> Result<std::fs::File> {
+        let path = self.1.with_extension("lock");
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+                "另一个工作台实例正在使用这份数据（{}），请先关掉它再启动。", path.display()
+            ).into()),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// 页面上改过的交易保护规则（按模式分开）。
+    pub fn trading_limits_path(&self) -> PathBuf {
+        self.1.with_extension("trading-limits.json")
     }
 
     /// 一键全平后的「暂停开仓」状态。
@@ -188,6 +204,39 @@ impl Store {
             [owner],
         )?;
         Ok(())
+    }
+
+    /// `since` 之后记下的异动（按现在的规则发现的，含成交额没达标的），规则预估用。
+    pub fn spikes_since(&self, since: i64) -> Result<Vec<Value>> {
+        query_json(&*self.db()?, "SELECT event FROM monitor_spike WHERE time >= ? ORDER BY time", [since])
+    }
+
+    /// 复盘用：还在库里的告警的体检结果，按（交易对, 告警时间）对应。早于影子记录功能补算的实时样本靠它补上体检。
+    pub fn alert_checkups(&self) -> Result<Vec<(String, i64, Value)>> {
+        let db = self.db()?;
+        let mut query = db.prepare_cached(
+            "SELECT json_extract(event, '$.symbol'), json_extract(event, '$.time'), json_extract(event, '$.context.checkup')
+                FROM monitor_alert WHERE json_extract(event, '$.context.checkup') IS NOT NULL",
+        )?;
+        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))?;
+        rows.map(|row| {
+            let (symbol, time, checkup) = row?;
+            Ok((symbol, time, serde_json::from_str(&checkup)?))
+        })
+        .collect()
+    }
+
+    /// 复盘用：有执行报告（真的成交过）的交易，最近的在前，最多 1000 笔。
+    pub fn executed_trades(&self) -> Result<Vec<Value>> {
+        query_json(&*self.db()?, "SELECT data FROM trade WHERE json_extract(data, '$.report') IS NOT NULL ORDER BY openedAt DESC LIMIT 1000", [])
+    }
+
+    /// 健康检查用：异动监控是否启用，监控进程的状态（offline 表示心跳超时）。
+    pub fn monitor_health(&self, now: i64) -> Result<(bool, String)> {
+        let db = self.db()?;
+        let enabled = read_rule(&db)?.is_some_and(|rule| rule.enabled);
+        let worker: String = db.query_row("SELECT CASE WHEN owner IS NOT NULL AND heartbeat > ? THEN state ELSE 'offline' END FROM monitor_worker WHERE key = 1", [now - LEASE_MS], |row| row.get(0))?;
+        Ok((enabled, worker))
     }
 
     pub fn status(&self, now: i64) -> Result<Value> {
@@ -281,7 +330,7 @@ impl Store {
                 event.to_string(),
                 now,
                 if rule.notify { "queued" } else { "disabled" },
-                now,
+                now + CHECKUP_WAIT_MS,
                 owner,
                 STRATEGY,
                 version
@@ -317,10 +366,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn save_context(&self, id: &str, context: &Value) -> Result<()> {
+    /// 保存告警的体检结果。还在等体检的钉钉推送马上可以发出。
+    pub fn save_context(&self, id: &str, context: &Value, now: i64) -> Result<()> {
         self.db()?.execute(
-            "UPDATE monitor_alert SET event=json_set(event,'$.context',json(?)) WHERE id=?",
-            params![context.to_string(), id],
+            "UPDATE monitor_alert SET event=json_set(event,'$.context',json(?)),
+                nextAttempt=CASE WHEN delivery='queued' AND attempts=0 THEN MIN(nextAttempt,?) ELSE nextAttempt END WHERE id=?",
+            params![context.to_string(), now, id],
         )?;
         Ok(())
     }
@@ -369,7 +420,7 @@ impl Store {
     pub fn active_trades(&self) -> Result<Vec<Value>> {
         query_json(
             &*self.db()?,
-            "SELECT data FROM trade WHERE status IN ('opening', 'open', 'closing') ORDER BY openedAt",
+            "SELECT data FROM trade WHERE status IN ('opening', 'checking', 'open', 'closing') ORDER BY openedAt",
             [],
         )
     }
@@ -377,6 +428,25 @@ impl Store {
     /// `time` 之后开仓的交易，用于计算当天亏损。
     pub fn trades_opened_since(&self, time: i64) -> Result<Vec<Value>> {
         query_json(&*self.db()?, "SELECT data FROM trade WHERE openedAt >= ? ORDER BY openedAt", [time])
+    }
+
+    /// 记一条雷达事件；同一事件已经记过时不重复记，返回是否新记了一条。
+    pub fn save_radar_event(&self, kind: &str, symbol: &str, reference: i64, time: i64, detail: &Value) -> Result<bool> {
+        let changed = self.db()?.execute(
+            "INSERT OR IGNORE INTO radar_event (kind, symbol, ref, time, detail) VALUES (?, ?, ?, ?, ?)",
+            rusqlite::params![kind, symbol, reference, time, detail.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// `since` 之后记下的雷达事件，最新的在前。
+    pub fn radar_events(&self, since: i64, limit: i64) -> Result<Vec<Value>> {
+        query_json(
+            &*self.db()?,
+            "SELECT json_object('kind', kind, 'symbol', symbol, 'ref', ref, 'time', time, 'detail', json(detail))
+             FROM radar_event WHERE time >= ? ORDER BY time DESC, symbol LIMIT ?",
+            rusqlite::params![since, limit],
+        )
     }
 
     pub fn trade(&self, id: &str) -> Result<Option<Value>> {
@@ -388,20 +458,46 @@ impl Store {
     pub fn recent_trades(&self, limit: i64) -> Result<Vec<Value>> {
         query_json(
             &*self.db()?,
-            "SELECT data FROM trade ORDER BY CASE WHEN status IN ('opening', 'open', 'closing') THEN 0 ELSE 1 END,
+            "SELECT data FROM trade WHERE COALESCE(json_extract(data, '$.hidden'), 0) = 0 ORDER BY CASE WHEN status IN ('opening', 'checking', 'open', 'closing') THEN 0 ELSE 1 END,
                 openedAt DESC LIMIT ?",
             [limit],
         )
     }
 
-    /// Remove completed trades as one batch. A missing ID is safe to retry.
-    pub fn delete_finished_trades(&self, ids: &[String]) -> Result<bool> {
+    /// 交易记录分页：`status` 是 all / active / closed / failed / unfilled，`mode` 是 all / demo / live。
+    /// `hidden` 为 true 时只看隐藏了的。返回这一页和总数。
+    pub fn trades_page(&self, status: &str, mode: &str, hidden: bool, page: i64, per_page: i64) -> Result<(Vec<Value>, i64)> {
+        let status_clause = match status {
+            "active" => "status IN ('opening', 'checking', 'open', 'closing')",
+            "closed" => "status = 'closed'",
+            "failed" => "status = 'failed'",
+            "unfilled" => "status = 'unfilled'",
+            _ => "1",
+        };
+        let mode_value = if matches!(mode, "demo" | "live") { mode } else { "" };
+        let filter = format!(
+            "COALESCE(json_extract(data, '$.hidden'), 0) = ? AND {status_clause} AND (? = '' OR json_extract(data, '$.mode') = ?)"
+        );
+        let db = self.db()?;
+        let total: i64 = db.query_row(&format!("SELECT COUNT(*) FROM trade WHERE {filter}"), params![hidden, mode_value, mode_value], |row| row.get(0))?;
+        let rows = query_json(&db, &format!(
+            "SELECT data FROM trade WHERE {filter} ORDER BY CASE WHEN status IN ('opening', 'checking', 'open', 'closing') THEN 0 ELSE 1 END,
+                openedAt DESC LIMIT ? OFFSET ?"
+        ), params![hidden, mode_value, mode_value, per_page, (page - 1).max(0) * per_page])?;
+        Ok((rows, total))
+    }
+
+    /// 给已结束的交易打标记（`hidden` / `excluded`），返回 false 表示里面有进行中的交易。
+    pub fn mark_finished_trades(&self, ids: &[String], field: &str, value: bool) -> Result<bool> {
+        if !matches!(field, "hidden" | "excluded") {
+            return Err("unknown trade flag".into());
+        }
         let ids = serde_json::to_string(ids)?;
         let mut db = self.db()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let blocked: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM trade WHERE id IN (SELECT value FROM json_each(?))
-                AND status NOT IN ('closed', 'failed'))",
+                AND status NOT IN ('closed', 'failed', 'unfilled'))",
             [&ids],
             |row| row.get(0),
         )?;
@@ -409,7 +505,30 @@ impl Store {
             return Ok(false);
         }
         tx.execute(
-            "DELETE FROM trade WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('closed', 'failed')",
+            &format!("UPDATE trade SET data = json_set(data, '$.{field}', json(?)) WHERE id IN (SELECT value FROM json_each(?))"),
+            params![if value { "true" } else { "false" }, ids],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// 「删除」已结束的交易：只是隐藏，不从数据库里删。每日亏损、冷却和统计照样算进去。
+    pub fn delete_finished_trades(&self, ids: &[String]) -> Result<bool> {
+        let ids = serde_json::to_string(ids)?;
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let blocked: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM trade WHERE id IN (SELECT value FROM json_each(?))
+                AND status NOT IN ('closed', 'failed', 'unfilled'))",
+            [&ids],
+            |row| row.get(0),
+        )?;
+        if blocked {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE trade SET data = json_set(data, '$.hidden', json('true'))
+                WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('closed', 'failed', 'unfilled')",
             [&ids],
         )?;
         tx.commit()?;
@@ -470,6 +589,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_one_instance_can_use_the_same_data() {
+        let directory = std::env::temp_dir().join(format!("instance-lock-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&directory.join("monitor.sqlite")).unwrap();
+        let held = store.lock_instance().unwrap();
+        assert!(store.lock_instance().unwrap_err().to_string().contains("另一个工作台实例"));
+        drop(held);
+        assert!(store.lock_instance().is_ok());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn trade_records_page_filter_and_flags() {
+        let store = Store::open_memory().unwrap();
+        for (index, (status, mode)) in [("closed", "demo"), ("open", "demo"), ("closed", "live"), ("failed", "demo"), ("unfilled", "demo")].iter().enumerate() {
+            store.save_trade(&json!({"id": format!("t{index}"), "symbol": "BTCUSDT", "status": status, "mode": mode, "openedAt": index})).unwrap();
+        }
+        let (rows, total) = store.trades_page("all", "all", false, 1, 2).unwrap();
+        // 进行中的排最前，其余按开仓时间倒序。
+        assert_eq!((rows.len(), total), (2, 5));
+        assert_eq!(rows[0]["id"], "t1");
+        assert_eq!(store.trades_page("closed", "demo", false, 1, 10).unwrap().1, 1);
+        assert_eq!(store.trades_page("all", "live", false, 1, 10).unwrap().1, 1);
+        // 进行中的不能打标记；已结束的可以隐藏、找回。
+        assert!(!store.mark_finished_trades(&["t1".into()], "hidden", true).unwrap());
+        assert!(store.mark_finished_trades(&["t0".into(), "t3".into()], "hidden", true).unwrap());
+        assert_eq!(store.trades_page("all", "all", false, 1, 10).unwrap().1, 3);
+        assert_eq!(store.trades_page("all", "all", true, 1, 10).unwrap().1, 2);
+        assert!(store.mark_finished_trades(&["t0".into()], "hidden", false).unwrap());
+        assert!(store.mark_finished_trades(&["t0".into()], "excluded", true).unwrap());
+        assert_eq!(store.trade("t0").unwrap().unwrap()["excluded"], true);
+        assert!(store.mark_finished_trades(&["t0".into()], "bogus", true).is_err());
+    }
+
+    #[test]
     fn deletes_finished_trades_atomically_and_accepts_a_retry() {
         let store = Store::open_memory().unwrap();
         for phase in ["opening", "open", "closing", "closed", "failed"] {
@@ -482,8 +635,10 @@ mod tests {
         let selection = ["failed".into(), "closed".into()];
         assert!(store.delete_finished_trades(&selection).unwrap());
         assert!(store.delete_finished_trades(&selection).unwrap());
-        assert!(store.trade("closed").unwrap().is_none());
-        assert!(store.trade("failed").unwrap().is_none());
+        // 只是隐藏：记录还在，每日亏损和冷却照样能读到，列表里不再显示。
+        assert_eq!(store.trade("closed").unwrap().unwrap()["hidden"], true);
+        assert_eq!(store.trade("failed").unwrap().unwrap()["hidden"], true);
+        assert_eq!(store.trades_opened_since(0).unwrap().len(), 5);
         assert_eq!(store.recent_trades(100).unwrap().len(), 3);
         assert_eq!(store.active_trades().unwrap().len(), 3);
     }
@@ -532,5 +687,25 @@ mod tests {
         assert_eq!(store.status(5_000).unwrap()["autoOrders"], json!([]));
         store.delete_spikes(&[event]).unwrap();
         assert_eq!(store.status(5_000).unwrap()["records"], json!([]));
+    }
+
+    #[test]
+    fn a_dingtalk_alert_waits_for_its_checkup_but_not_forever() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let rule = Rule { enabled: true, notify: true, ..Rule::default() };
+        store.save_rule(rule).unwrap();
+        assert!(store.heartbeat("owner", "connected", 5_000).unwrap());
+        let event = |time: i64| json!({"symbol":"BTCUSDT","time":time,"threshold":-5,"change":-5});
+        assert!(store.confirm("first", &event(5_000), rule, "owner", 0, 5_000).unwrap());
+        assert!(store.confirm("second", &event(6_000), rule, "owner", 0, 6_000).unwrap());
+        // 体检还没好：先不发。
+        assert!(store.claim_delivery(6_000).unwrap().is_none());
+        // 第二条的体检先完成，它马上可以发，并且带上体检结果。
+        store.save_context("second", &json!({"checkup": {"plus": 1}}), 7_000).unwrap();
+        let delivery = store.claim_delivery(7_000).unwrap().unwrap();
+        assert_eq!((delivery.id.as_str(), &delivery.event["context"]["checkup"]["plus"]), ("second", &json!(1)));
+        // 第一条一直没有体检结果，等满 20 秒也照常发出。
+        assert!(store.claim_delivery(24_999).unwrap().is_none());
+        assert_eq!(store.claim_delivery(25_000).unwrap().unwrap().id, "first");
     }
 }

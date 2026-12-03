@@ -4,12 +4,12 @@ setlocal DisableDelayedExpansion
 pushd "%~dp0docs\playground" || goto :missing_project
 
 set "PLAYGROUND_PORT=3000"
-set "PLAYGROUND_MONITOR_ONLY="
 set "PLAYGROUND_NODE_MIN=24"
 if not "%~1"=="" set "PLAYGROUND_PORT=%~1"
+rem "monitor" and "rust" are older spellings of the default; an optional port may follow them.
 if /i "%~1"=="monitor" (
-    set "PLAYGROUND_MONITOR_ONLY=1"
     set "PLAYGROUND_PORT=3000"
+    if not "%~2"=="" set "PLAYGROUND_PORT=%~2"
 )
 if /i "%~1"=="rust" (
     set "PLAYGROUND_PORT=3000"
@@ -39,34 +39,20 @@ if errorlevel 1 (
     goto :failed
 )
 
+rem The workbench page and APIs are served by the Rust service itself; Next.js is only the optional code runner.
+set "PLAYGROUND_WORKBENCH_PORT=%PLAYGROUND_PORT%"
 set "PLAYGROUND_URL=http://127.0.0.1:%PLAYGROUND_PORT%/"
-if defined PLAYGROUND_MONITOR_ONLY goto :prepare
-curl.exe --noproxy "*" --fail --silent --max-time 5 "%PLAYGROUND_URL%" 2>nul | findstr /L /C:"<title>CCXT Markets</title>" >nul
+curl.exe --noproxy "*" --silent --max-time 5 -o nul "%PLAYGROUND_URL%" 2>nul
 if not errorlevel 1 (
-    echo This port already serves a CCXT Markets instance. Stop it or choose another port.
+    echo Port %PLAYGROUND_PORT% is already in use. Stop the other program or choose another port, for example: start-playground.cmd 3002
     goto :failed
 )
 
-:prepare
 call :configure_proxy
 
-if defined PLAYGROUND_MONITOR_ONLY goto :monitor
-
-if not exist "node_modules\next\dist\bin\next" (
-    echo Installing Playground dependencies...
-    call :install_dependencies
-    if errorlevel 1 goto :failed
-)
-
-echo Open the market lookup after Next.js is ready: %PLAYGROUND_URL%
+echo Open the workbench after the Rust service is ready: %PLAYGROUND_URL%
 echo Press Ctrl+C in this window to stop the server.
 "%PLAYGROUND_NODE%" "scripts\start-rust-markets.mjs"
-if errorlevel 1 goto :failed
-popd
-exit /b 0
-
-:monitor
-"%PLAYGROUND_NODE%" "scripts\start-rust-markets.mjs" --monitor-only
 if errorlevel 1 goto :failed
 popd
 exit /b 0
@@ -85,26 +71,9 @@ if not defined NO_PROXY set "NO_PROXY=localhost,127.0.0.1,::1"
 echo Using the Windows system proxy for outbound HTTPS requests.
 exit /b 0
 
-:install_dependencies
-if /i "%PLAYGROUND_NODE%"=="%CD%\runtime\node\node.exe" if exist "runtime\node\node_modules\npm\bin\npm-cli.js" (
-    "%PLAYGROUND_NODE%" "runtime\node\node_modules\npm\bin\npm-cli.js" ci
-    exit /b
-)
-if exist "runtime\windows-npm\bin\npm-cli.js" (
-    "%PLAYGROUND_NODE%" "runtime\windows-npm\bin\npm-cli.js" ci
-    exit /b
-)
-where npm.cmd >nul 2>&1
-if errorlevel 1 (
-    echo npm is required to install dependencies. Install Node.js LTS with npm.
-    exit /b 1
-)
-call npm.cmd ci
-exit /b
-
 :failed
 popd
-echo CCXT Markets did not start. Check the error above.
+echo The workbench did not start. Check the error above.
 pause
 exit /b 1
 

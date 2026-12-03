@@ -350,15 +350,6 @@ impl History {
         Ok(Some((buy, sell)))
     }
 
-    /// 研究数据的时间范围：起点不算 BTC 为 200 日均线多下载的部分，终点是最后一根小时K线的结束时间。
-    pub fn hour_range(&self) -> Result<(Option<i64>, Option<i64>)> {
-        Ok(self.db()?.query_row(
-            "SELECT MIN(CASE WHEN symbol != 'BTCUSDT' THEN time END), MAX(time) + 3600000 FROM kline_1h",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?)
-    }
-
     /// 页面用的统计数字，不让页面等待：有旧结果就先返回旧的，过期了在后台重新数；
     /// 第一次没有结果时才在后台线程里数完再返回。数数要扫描上千万行，放在后台不会卡住其他请求。
     pub async fn status_in_background(self: &Arc<Self>) -> Option<Value> {

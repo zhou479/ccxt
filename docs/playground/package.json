@@ -7,7 +7,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "monitor": "node scripts/start-rust-markets.mjs --monitor-only",
+    "workbench": "node scripts/start-rust-markets.mjs",
+    "monitor": "node scripts/start-rust-markets.mjs",
     "lint": "next lint",
     "setup-runtimes": "bash scripts/setup-runtimes.sh"
   },

@@ -26,3 +26,10 @@ CREATE TABLE IF NOT EXISTS trade (
 );
 CREATE INDEX IF NOT EXISTS trade_status ON trade (status);
 CREATE INDEX IF NOT EXISTS trade_time ON trade (openedAt);
+-- 异动雷达发现的事件（资金费率结算周期变化、新上线合约、下架排期），给以后的研究当样本。
+-- 同一类事件按 (kind, symbol, ref) 去重；ref 是事件本身的时间，比如上线时间、下架时间。
+CREATE TABLE IF NOT EXISTS radar_event (
+    kind TEXT NOT NULL, symbol TEXT NOT NULL, ref INTEGER NOT NULL, time INTEGER NOT NULL, detail TEXT NOT NULL,
+    PRIMARY KEY (kind, symbol, ref)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS radar_event_time ON radar_event (time);

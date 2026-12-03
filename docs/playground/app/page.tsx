@@ -14,8 +14,7 @@ import {
   type RunnableLanguageId,
 } from "@/lib/languages";
 import { examples, defaultExample, codeFor } from "@/lib/examples";
-import { apiUrl, BASE_PATH } from "@/lib/basePath";
-import MarketsPage from "./markets/page";
+import { apiUrl } from "@/lib/basePath";
 
 type Theme = "light" | "dark";
 
@@ -27,9 +26,9 @@ function initialCode(): Record<RunnableLanguageId, string> {
   return out;
 }
 
+// 量化工作台已经搬到 Rust 服务（market-service/web/，默认 http://127.0.0.1:3000），这里只剩代码运行器。
 export default function Page() {
-  // The upstream docs deployment serves the code editor at /playground.
-  return BASE_PATH === "/playground" ? <Playground /> : <MarketsPage />;
+  return <Playground />;
 }
 
 function Playground() {

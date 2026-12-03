@@ -1,9 +1,11 @@
 "use client";
 
-import Link from "next/link";
 import { languages, type LanguageId } from "@/lib/languages";
 import { examples } from "@/lib/examples";
 import Logo from "./Logo";
+
+/** 量化工作台由 Rust 服务直接提供（scripts/start-rust-markets.mjs 启动），和代码运行器不在一个端口。 */
+const WORKBENCH_URL = process.env.NEXT_PUBLIC_WORKBENCH_URL || "http://127.0.0.1:3000";
 
 export default function Toolbar({
   language,
@@ -76,9 +78,9 @@ export default function Toolbar({
 
       <div className="toolbar-spacer" />
 
-      <Link className="btn btn-outline markets-link" href="/markets">
-        Markets
-      </Link>
+      <a className="btn btn-outline markets-link" href={WORKBENCH_URL} target="_blank" rel="noopener noreferrer">
+        工作台
+      </a>
 
       <button
         className="btn btn-icon btn-ghost"

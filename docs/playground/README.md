@@ -33,9 +33,13 @@ On Windows, double-click `start-playground.cmd` at the repository root. It
 requires Node.js 24 or later with npm for the first dependency installation.
 You can also extract the Windows Node.js ZIP so that `node.exe` and
 `node_modules/npm` are directly under `docs/playground/runtime/node`.
-When the server is ready, open <http://127.0.0.1:3000/>. Use
-`start-playground.cmd 3001` for a different web port. The older `rust` argument
-also starts the Rust service.
+When the Rust service is ready, open the quant workbench at <http://127.0.0.1:3000/>.
+Use `start-playground.cmd 3002` for a different port. The older `monitor` and
+`rust` arguments mean the same thing now.
+
+> **量化工作台（本机）**：`node scripts/start-rust-markets.mjs` 只起 Rust 服务，工作台的页面和接口都由它提供，
+> 打开 <http://127.0.0.1:3000>（`PLAYGROUND_WORKBENCH_PORT` 可改）。需要代码运行器时加 `--with-playground`，
+> 它在 <http://127.0.0.1:3001>（`PLAYGROUND_PORT` 可改）。工作台的说明见下面「量化工作台」一节。
 
 ### Rust market backend
 
@@ -59,33 +63,25 @@ New-Item -ItemType Directory -Force docs/playground/market-service/bin/win32-x64
 Copy-Item docs/playground/market-service/target/x86_64-pc-windows-msvc/release/playground-market-service.exe docs/playground/market-service/bin/win32-x64/
 ```
 
-The launcher assigns Rust an available loopback port and passes its address
-and a fresh internal token to Next.js. It reuses existing SQLite monitoring
-records and DingTalk settings. Stop any monitor from an earlier version before
-starting the Rust service against the same database.
+The launcher runs the Rust service on `127.0.0.1:3000` with a fresh local token.
+The Rust service serves the workbench page itself (`market-service/web/`) and
+embeds the token in it, so nothing else is needed. It reuses existing SQLite
+monitoring records, trading settings and DingTalk settings. Stop any monitor from
+an earlier version before starting the Rust service against the same database.
 
-You can also run the services separately from `docs/playground`. Set
-`PLAYGROUND_LOCAL_SETTINGS=1` and the same `PLAYGROUND_MARKET_SERVICE_TOKEN`
-for both processes. Generate the token with
-`node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`
-and keep it in the server environment. Run
-`cargo run --locked --manifest-path market-service/Cargo.toml` in one terminal.
-In the other, set `PLAYGROUND_MARKET_SERVICE_URL=http://127.0.0.1:3101` and run
-`npm run dev -- --hostname 127.0.0.1`. If Node uses an HTTP proxy, include
-`127.0.0.1` in its `NO_PROXY` list. The Rust service reads `HTTPS_PROXY`,
-`PLAYGROUND_MONITOR_DB`, and DingTalk environment values from its own process.
-The live Binance stream supports direct TLS and unauthenticated HTTP CONNECT
-proxies, including the Windows system proxy used by the launcher.
+You can also run the Rust service alone from `docs/playground`:
+`cargo run --locked --manifest-path market-service/Cargo.toml`. It reads `.env.local`
+and `.env` from the current directory, defaults to local mode on `127.0.0.1:3000`
+and generates a token when `PLAYGROUND_MARKET_SERVICE_TOKEN` is unset.
+The Rust service reads `HTTPS_PROXY`, `PLAYGROUND_MONITOR_DB`, and DingTalk
+environment values from its own process. The live Binance stream supports direct
+TLS and unauthenticated HTTP CONNECT proxies, including the Windows system proxy
+used by the launcher. The Binance USDⓈ-M REST requests use the repository's CCXT
+Rust SDK.
 
-Next.js forwards market API requests and strategy notifications to Rust. The
-Rust service handles market directories,
-quotes, order books, funding, volume, alert context, liquidation risk, market
-caps, token fundamentals, holder research, and the background strategy monitor.
-The Binance USDⓈ-M REST requests use the repository's CCXT Rust SDK. The
-background monitor reads the original public mini-ticker frames over Tokio.
-Market APIs return HTTP 503 when the Rust service is unavailable or its URL
-is missing. Next.js serves the browser interface and multi-language code
-runner.
+Next.js now only serves the multi-language code runner (`--with-playground`
+locally, `--production` in Docker). The old Next.js workbench and its `/api`
+proxies to Rust were removed in 2026-12.
 
 In development, source changes are applied by Fast Refresh. Development
 uses `.next-dev` and production builds use `.next`, so running a production
@@ -96,21 +92,13 @@ cd docs/playground
 npm install
 npm run setup-runtimes        # optional but recommended (see below)
 cp .env.example .env.local    # set PLAYGROUND_AI_URL for the AI panel
-node scripts/start-rust-markets.mjs  # http://127.0.0.1:3000
+node scripts/start-rust-markets.mjs                    # 量化工作台 http://127.0.0.1:3000
+node scripts/start-rust-markets.mjs --with-playground  # 另外起代码运行器 http://127.0.0.1:3001
 ```
-
-The local homepage lists crypto assets with an active USDT-margined perpetual
-contract on Binance. Binance and OKX market directories use exchange metadata to
-exclude stock, index, commodity, and other non-crypto markets. Select a coin and
-switch platforms to view its USDT-quoted pairs across Binance and OKX. The USDT filter also
-applies to Binance Alpha. Markets with multiple pairs offer a pair selector.
-Alpha pairs are grouped by coin symbol and include their Binance ID and,
-when available, their chain and token address to distinguish same-name tokens.
 
 The price movement monitor stores its DingTalk notification preference separately
 from price monitoring. The monitor watches the Binance USDT perpetual crypto
-directory shared with coin research. Both sections count each coin once,
-including when a coin has several contracts.
+directory.
 
 The contract market-cap API starts with one bulk request to the Binance website's market
 catalog and matches its circulating market caps to the USDⓈ-M contract
@@ -514,19 +502,49 @@ of history on disk. With Node.js 24, `node --run monitor` from
 USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
 `market-service/src/trading.rs` 里的统一执行层处理：
 
-1. 检查风控上限，设置杠杆，市价开仓。
-2. 立刻在币安挂好止损和止盈条件单（按标记价格触发）。这样即使本服务停止，
-   交易所仍可执行保护单。如果止损或止盈单被拒绝，服务会尝试市价平仓。
+1. 检查风控上限，设置杠杆，用**带价格保护的限价 IOC 单**开仓（见下面「执行加固」）。
+2. 立刻在币安挂好止损和止盈条件单（按标记价格触发），并回读核对。这样即使本服务停止，
+   交易所仍可执行保护单。止损单没挂上，服务会立即平掉这笔；止盈单没挂上只提醒。
 3. 每 5 秒检查一次进行中的交易：
+   - 开仓结果未知的，按订单号核对结局；
    - 交易所里的仓位没了，说明止损或止盈触发了，系统会撤掉另一张条件单；
-   - 超过最长持仓时间的交易，会市价平仓。
+   - 超过最长持仓时间的交易，会用限价 IOC 平仓，限价内没平完就按新报价继续平。
 
-策略通过统一执行层下单后，订单显示在 **交易策略 → 下单记录** 中。当前由测试策略下单，
-异动监控策略仅记录告警。当前账户进行中的交易可使用 **市价平仓** 按钮。
+#### 执行加固（2026-12，参考 arb-bot 的执行层）
+
+- **没有无上限的市价单**：开仓、平仓都是限价 IOC，买价不超过卖一 ×(1 + 滑点上限)，卖价不低于买一 ×(1 − 滑点上限)，
+  滑点上限默认 1%（`PLAYGROUND_MAX_SLIPPAGE_PERCENT`，0.05 ~ 5）。限价内成交多少算多少，按实际数量挂止损止盈；
+  一点没成交记为「未成交」，不算失败。
+- **区分「被拒」和「结果未知」**：订单号先写进交易记录再发单。超时、断线、5xx 这类结果未知的不当成失败、不重发，
+  交易停在「待核对」，后台按订单号查回结局（15 秒后还查不到才认定交易所没收到）。
+- **认定「没成交」前要有确凿证据**：币安的下单回应（`newOrderRespType=RESULT`）常常只有成交数量，没有成交额和均价
+  （2026-12-02 模拟盘实测踩到：一笔已成交的单被当成「未成交」，留下了没有止损的仓位）。现在只有交易所明确说成交数量为 0
+  才算没成交；有数量没金额就按订单号查完整结果；认定没成交之前还会再看一眼交易所持仓，有持仓就按成交处理并挂上保护单。
+- **对账不占交易台**：对账只读，不再占交易台的锁，免得每分钟让下单碰上「正忙」。
+- **下单后回读核对**：币安会悄悄忽略不认识的参数，所以开仓单核对类型、有效方式、方向和限价，
+  止损止盈单核对类型、方向、持仓方向和触发价；不符的条件单撤掉，当成没挂上。
+- **先预览、再确认**：`POST /api/trading/preview` 走完和下单相同的全部检查，现拉盘口给出计划
+  （数量、最优价、预估成交均价和滑点、限价、保证金、止损止盈价），不下单、不改任何设置。实盘下单要手输币种名确认；
+  页面下单出错会锁住按钮，先核对，点「再下一笔」才解锁。
+- **补全的检查**（每条拒绝都写明是哪条规则拦的）：盘口深度（价格保护以内要能成交整笔）、可用保证金
+  （所需保证金 × 1.1）、盘口数据超过 5 秒没更新、对账太旧时开仓前现对一次。
+- **对账更严**：持仓对不上（止损单缺失、数量不符、有不是策略开的持仓）都会暂停开新仓；止盈单缺失、多余挂单只提醒。
+- **熔断**：连续 3 笔异常（开仓结果未知、止损没挂上被迫平仓）自动暂停开新仓并通知；没成交、开仓前被拒的不算。
+- **执行报告**：每笔记下下单前的最优价、预估均价和限价，对比实际成交均价，算出滑点和耗时，「下单记录」开仓价旁显示滑点。
+- **交易台不排队**：已有下单、平仓或后台检查在跑时，最多等 3 秒，还没轮到就返回 409「交易台正忙」。
+  下单、平仓、一键全平在独立任务里执行，浏览器关掉也不会把「开仓 → 挂止损」劈成两半。
+- **记录只隐藏、不删除**：「删除」下单记录只是隐藏，每日亏损上限、冷却和统计照样算进去
+  （以前删掉当天亏损的记录就能绕过每日亏损上限）。
+- **失败时偏安全**：暂停开仓的状态文件读不出来时按「已暂停」处理；同一份数据只允许一个服务实例运行（`monitor.lock`），
+  防止两个实例用同一个账号重复下单；收到停止信号后不再接受新的下单和平仓，等进行中的做完（最多 120 秒）再退出。
+- **钉钉**：同一编号的消息 30 分钟内只发一次（例如同一笔「平仓未完成」），发送前把 32 位以上的十六进制串抹掉。
+
+策略通过统一执行层下单后，订单显示在 **持仓** 页的交易记录中（旧页面叫「下单记录」）。当前由测试策略下单，
+异动监控策略仅记录告警。当前账户进行中的交易可使用 **限价平仓** 按钮。
 在 **下单记录** 可搜索交易对、按状态和账户筛选，结果每页显示 10 条。
 点击 **详情** 可查看策略、止损止盈、开仓和平仓手续费及订单明细。
-可勾选单条记录，或跨页全选符合筛选条件的已结束记录后删除。更改筛选条件会清除勾选。
-开仓中、持仓中和平仓中的记录会保留。删除只作用于本地交易记录。
+可勾选单条记录，或跨页全选符合筛选条件的已结束记录后隐藏。更改筛选条件会清除勾选。
+进行中的记录不能隐藏。隐藏只是不显示，每日亏损和统计照样计入。
 下单记录按币安返回的实际成交数量和成交额显示开、平仓均价及净盈亏。
 两侧手续费分别按普通用户 Taker 费率 0.05% 估算，净盈亏不计资金费。
 止损止盈触发后按实际订单查询成交，缺少可核实成交数据时显示空值。
@@ -562,7 +580,7 @@ USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
 
 #### 交易保护
 
-**交易策略 → 交易保护** 在连接币安账号后显示，对所有策略生效（所有开仓都经过 `Trader::submit`）：
+工作台 **设置 → 交易保护** 在连接币安账号后显示，对所有策略生效（所有开仓都经过 `Trader::submit`）：
 
 - **每日亏损上限**：北京时间当天平仓的交易合计亏损达到上限，就暂停开新仓，第二天 0 点自动恢复。
   默认模拟盘 100 USDT、实盘 10 USDT，可用 `PLAYGROUND_DAILY_LOSS_LIMIT` 修改。
@@ -658,26 +676,22 @@ USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
 
 **第 2 步：检查连接（只读，不下单）**
 
-浏览器打开 <http://127.0.0.1:3000/markets>，展开 **交易策略 → 测试策略**：
+浏览器打开 <http://127.0.0.1:3000/#settings>，看 **币安账号** 和 **测试下单** 两块：
 
 - 顶部显示橙色「模拟盘」标签和「可用 xxx USDT」，说明 Key 有效、连接的是模拟盘；
 - 显示「余额读取失败：API-key format invalid（-2014）」等错误，说明 Key 填错或不是模拟盘 Key。
 
-也可以用命令行查看同一份状态：
-
-```bash
-curl -s -H "Host: 127.0.0.1:3000" http://127.0.0.1:3000/api/trading
-```
+（`/api/trading` 等本机接口要带本机令牌，令牌嵌在页面里；直接看页面最方便。）
 
 **第 3 步：模拟盘端到端测试**
 
-选择做多或做空，核对金额、杠杆和保护参数，点击 **运行测试策略** 并在弹窗中确认。
-在 **交易策略 → 下单记录** 中逐项核对：
+选择做多或做空，填好金额、杠杆和保护参数，点 **预览**：后端走完全部检查、现拉盘口给出计划（数量、限价、预估成交价、保证金）。
+核对后点 **确认下单**（实盘要手输币种名）。然后到 **持仓** 页的持仓卡和交易记录（点「详情」看订单）逐项核对：
 
 | 测试项 | 操作 | 页面上应看到 | 币安模拟盘上应看到 |
 | --- | --- | --- | --- |
-| 开仓 + 挂保护单 | 运行测试策略 | 状态「持仓中」；订单：开仓·已成交、止损·已挂单、止盈·已挂单 | 「仓位」中有该合约；「条件单」中有两张止盈止损单 |
-| 手动平仓 | 点击「市价平仓」 | 状态「已平仓 · 手动平仓」；止损、止盈·已撤销；平仓·已成交 | 仓位和条件单都消失 |
+| 开仓 + 挂保护单 | 预览后确认下单 | 状态「持仓中」；订单：开仓·已成交、止损·已挂单、止盈·已挂单 | 「仓位」中有该合约；「条件单」中有两张止盈止损单 |
+| 手动平仓 | 持仓卡上点「平仓…」，核对预览后确认 | 状态「已平仓 · 手动平仓」；止损、止盈·已撤销；平仓·已成交 | 仓位和条件单都消失 |
 | 止损或止盈触发 | 把止损、止盈都改为 `0.2%` 再运行，等待价格波动 | 「已平仓 · 止损触发」或「止盈触发」，另一张条件单「已撤销」 | 仓位消失，条件单清空 |
 | 持仓到期 | 持仓时间填 `1` 分钟，止损止盈填大一些（如 5%） | 约 1 分钟后「已平仓 · 持仓到期，市价平仓」 | 仓位和条件单都消失 |
 
@@ -721,31 +735,62 @@ curl -s -H "Host: 127.0.0.1:3000" http://127.0.0.1:3000/api/trading
 
 ### 量化工作台
 
-本机启动后打开 <http://127.0.0.1:3000/workbench>。这是独立的新页面，行情页 `/markets` 保持不变：
+本机运行 `node scripts/start-rust-markets.mjs` 后打开 <http://127.0.0.1:3000>。页面由 Rust 服务直接下发
+（`market-service/web/`：一个 HTML、一个 CSS、几个原生 JS 模块，编进二进制，不需要构建工具），只在本机模式下可用。
+五个页签按「发现 → 规则 → 管理 → 复盘」组织：
 
-- **总览**：自动策略和交易保护的运行状态、对账结果、一键全平 / 恢复开仓；账户权益、可用余额、今日盈亏（已实现，含估算手续费）、
-  持仓浮动盈亏；今日亏损额度进度条；**累计盈亏曲线**（每笔平仓时跳到新的累计值，可切换 7 天 / 30 天 / 全部，鼠标悬停查看每笔）；
-  当前持仓（含标记价、止损止盈、浮动盈亏，手动下的单标为「手动下单」）和最近成交。每 5 秒刷新一次。
-- **异动监控中心**：异动监控是否在运行、当前规则、今日告警和今日异动数量、最近一次异动、「监控指标」区域（之后在这里添加想监控的指标）和告警记录。
-- **策略**：现在只有异动监控策略，卡片上显示类型、运行状态和今日数据，可以直接启停或展开参数设置。
-  停止策略只是不再告警（或不再开新仓），已有仓位继续由止损止盈管理。策略列表在 `lib/strategy-list.ts`。
-- **研究**：二级分类切换
-  - 「行情查询」：币种深度调研；
-  - 「研究数据」：按类型分组列出本地数据库里有哪些数据（小时级：合约列表、小时K线、资金费率；分钟级：1 分钟K线、持仓量；
-    实时存档：资金费率快照、强平单、多空比），每类写明是什么、有多少、用来做什么，后面有「更新 / 取消更新 / 删除」按钮。
-    同一时间只能更新一类；正在更新时不能删除；存档类由程序运行时自动记录，只能删除。统计数字在后台计算并缓存一分钟。
-- **设置**：币安账号、钉钉推送、测试下单和全部下单记录。
+- **异动**：监控状态和今天的数字；最近告警的体检卡，点开就地看这个币的走势、持仓量、爆仓、资金费率、盘口和基本面；
+  实时雷达和全部异动记录折叠在下面。
+- **策略**：异动规则和交易保护规则，保存前预估最近 24 小时会告警几次；启停监控、开关钉钉通知。
+- **持仓**：账户、交易保护状态（暂停 / 恢复、对账、一键全平）、每笔持仓、累计盈亏曲线和交易记录；平仓先预览再确认。
+- **复盘**：信号统计、告警影子记录（体检准不准）、成本校准、持币集中度和研究数据管理。
+- **设置**：币安账号（模拟盘 / 实盘）、钉钉推送、测试下单和后台服务状态。
 
-账户资金和持仓来自币安 `/fapi/v3/account` 和 `/fapi/v3/positionRisk`，缓存 10 秒；已实现盈亏和曲线按本地交易记录计算。
-刚平仓、成交明细还没拿到时，盈亏按触发止损保守估算，通常 1 分钟内自动更正。分页记在地址栏的 `#`（如 `/workbench#settings`）。
+各页的细节和约定见下面「工作台的页面与约定」。本节之后到「工作台的页面与约定」之前的几节，是各功能加入时的记录：
+功能本身都还在（搬进了新页面），但里面提到的 `app/workbench/`、`app/markets/`、`lib/*.ts` 等前端文件已在 2026-12 删除。
 
-行情页的币种深度调研拆成了独立组件 `app/markets/coin-research.tsx`，异动监控组件 `market-monitor.tsx` 可以只显示策略设置或告警记录，
-行情页本身的显示不变。
+#### 实时雷达（异动监控中心）
 
-改动的文件：`app/workbench/`（新增：页面、总览、策略、研究、盈亏曲线、样式）、`lib/pnl-chart.ts`、`lib/strategy-list.ts`（新增，含测试）、
-`app/markets/coin-research.tsx`（新增，从 `page.tsx` 拆出）、`app/markets/page.tsx`、`market-monitor.tsx`、`alert-records.tsx`、
-`lib/trading-types.ts`、`market-service/src/trading/overview.rs`（新增，`GET /api/trading/overview`）、`trading.rs`、`routes.rs`、
-`app/api/trading/overview/`、`lib/market-service-proxy.ts`。
+后端 `market-service/src/radar.rs`，接口 `GET /api/monitor/radar`（需要本机令牌），页面每 30 秒刷新一次。
+它和价格异动告警是分开的：不管告警规则开没开，只要程序在运行，雷达就在运行。**雷达只用来看盘，没有经过历史检验，不会自动下单。**
+
+| 区块 | 内容 | 数据来源 |
+|---|---|---|
+| 数据来源 | 每个来源最近一次更新的时间；超过两个周期没更新标黄（延迟），推送断开标红（中断） | — |
+| 市场温度 | 5 分钟、15 分钟、1 小时里涨跌超过自身正常波动 3 倍的合约数；BTC 涨跌；15 分钟强平总额；按成交额加权的平均资金费率；横盘增仓的合约数 | 下面各项 |
+| 异动最强 | 按 15 分钟强度排序的前 10 个合约，显示三个窗口的涨跌幅和强度 | 行情推送 `!miniTicker@arr` |
+| 强平聚集 | 15 分钟里多单、空单被强平的金额，以及占 24 小时成交额的比例 | 强平推送 `!forceOrder@arr` |
+| 持仓量异动 | 按 15 分钟持仓量强度排序的前 10 个合约：持仓量变化和强度、同一段时间的价格变化、60 分钟振幅、持仓金额，符合条件的标「横盘增仓」 | `openInterestHist`（每 5 分钟） |
+| 持仓量 × 价格四象限 | 价涨仓涨（新多头进场）、价涨仓跌（空头回补）、价跌仓涨（新空头进场）、价跌仓跌（多头离场），各列持仓量变化最大的 5 个 | 同上 |
+| 资金费率极值 | 资金费率最高和最低的各 5 个，带结算周期和基差 | `premiumIndex`（每分钟）、`fundingInfo`（每 5 分钟） |
+| 基差偏离最大 | 标记价相对指数价偏离最大的 10 个 | `premiumIndex` |
+| 短结算周期 | 结算周期为 1–2 小时的合约（包括成交额不够门槛的） | `fundingInfo` |
+| 事件与风险 | 安排下架的合约、7 天内上线的合约、记录下的事件 | `exchangeInfo`（每 10 分钟） |
+
+- **统计范围**：数据始终收集正在交易的全部 USDT 加密永续合约（约 520 个，内存约 10 MB，不写硬盘）。页面右上角可以切换统计范围
+  「全部 / ≥500 万 / ≥2000 万」（按 24 小时成交额，接口参数 `minTurnover`），默认全部。冷门币成交稀疏，强度容易偏高，需要时用范围过滤。
+  「短结算周期」和「事件」不受范围限制。
+- **强度**：涨跌幅 ÷（窗口开始前 24 小时 1 分钟收益率的 σ × √窗口分钟数），和信号统计的 zScore 是同一个算法、同一个函数（`signals.rs` 的 `return_sigma`）。
+  启动时每个合约下载最近 1500 根 1 分钟K线（每秒一个请求，约每分钟 600 权重，币安限额每分钟 2400），全部合约约 9 分钟补齐，
+  一次性下载约 80 MB，成交额大的先补；行情推送断开超过 5 分钟会重新下载。
+- **持仓量**：用 `openInterestHist` 的 5 分钟数据，和存档、研究、币安公开数据仓库是同一个口径。第一次每个合约读最近 300 个点（25 小时），
+  之后每 5 分钟（整点后 120 秒，币安要整点后一分半左右才出新点）只补最近 6 个。
+  持仓量直接请求公开接口（不经过 ccxt 的共用连接），同时 4 个请求，全部合约约 1 分钟读完（一个一个读要 5 分钟以上，会赶不上下一轮）。
+  全部合约每 5 分钟约 520 次请求，币安这个接口的限额是每个 IP 每 5 分钟 1000 次，和存档共用；被限流时停下这一轮，下一轮再读。
+  有一部分合约的新点出得晚，一轮读完后过 60 秒把还没拿到最新整点数据的合约再读一次。
+  持仓量强度 = 15 分钟持仓量变化 ÷（前 24 小时 5 分钟变化的 σ × √3），σ 和价格强度用同一个函数。价格变化和振幅按持仓量的时间点计算，所以比实时行情晚几分钟。
+- **横盘增仓**（初始规则，没有经过历史检验）：60 分钟收盘价振幅 ≤ 1.5%，15 分钟持仓量增加 ≥ 2%，而且持仓量强度 ≥ 3 倍。
+  规则写在 `market-service/src/detectors.rs`，以后做历史回测时直接用同一份规则。出现时记一条 `quietOiSurge` 事件，同一个合约 30 分钟内只记一次。
+- **下架排期**：根据合约列表里的交割时间（`deliveryDate`）判断。永续合约默认是 2100 年，币安安排下架时一般会改成下架时间。
+- **事件库**：结算周期变化、新上线、安排下架、横盘增仓写进本地数据库 `monitor.sqlite` 的 `radar_event` 表，同一事件只记一次，给以后的研究当样本。
+  结算周期是和上一次读取相比，所以程序重启后的第一次读取只当作基准，不记事件；上线不到 2 天的合约不记结算周期变化。
+- **强平会少算**：币安每个合约每秒只推最新一笔强平。
+- 设置 `PLAYGROUND_RADAR=0` 可以关闭雷达。
+
+改动的文件：`market-service/src/radar.rs`、`detectors.rs`（新增，含测试）、`main.rs`、`routes.rs`、`store.rs`、`store.sql`（新增 `radar_event` 表）、
+`binance.rs`（新增 `fundingInfo` 接口）、`signals.rs`（σ 算法抽成 `return_sigma` 共用）、`monitor.rs`、`archive.rs`（复用行情和强平推送的解析）；
+前端 `app/workbench/radar-panels.tsx`、`use-radar.ts`（新增）、`monitor-center.tsx`、`workbench.module.css`、`lib/radar.ts`（新增，含测试）、
+`app/api/monitor/radar/`（新增）、`lib/market-service-proxy.ts`。
 
 ### 信号效果统计
 
@@ -830,66 +875,26 @@ curl -s -H "Host: 127.0.0.1:3000" http://127.0.0.1:3000/api/trading
 cd market-service && cargo test signals
 ```
 
-```bash
-node --test lib/signal-stats.test.mjs
-```
+（前端的 `lib/signal-stats.ts` 已删除，统计改在 `market-service/src/review.rs`，测试包含在 `cargo test` 里。）
 
-### 中低频策略检验（资金费率）
+### 小时级研究数据
 
-分钟级异动在扣除成本后没有优势，所以转向持仓几小时到几天的策略：周期越长，手续费和滑点占比越小。
-**行情 → 交易策略 → 中低频策略检验** 面板先检验「资金费率极端值」。只在本机设置模式下可用。
-
-#### 研究数据集
+研究页「研究数据」可以下载小时级数据，留给以后回测持仓几小时到几天的策略：
 
 - **小时K线和资金费率**：两年的小时K线只有 1 分钟K线的六十分之一，100 多个合约几分钟到一两个小时就能下完，之后只补缺的部分。
 - **合约全集包含已下架合约**：交易所列表里的 USDT 加密永续合约（含状态为 SETTLING 的已下架合约），
   加上币安公开数据仓库（data.binance.vision）里有、交易所列表里已经没有的合约。不包含股票、商品和指数合约。
   只看今天还在交易的币会漏掉跌到下架的那些，做多类策略的结果会偏乐观（幸存者偏差）。
   下架后币安仍返回成交额为 0 的平盘K线，读取时截掉。无法访问公开数据仓库时，只少了那部分很早下架的合约，页面会提示。
-- **行情阶段**：按 BTC 日收盘价和 200 日均线划分，收盘在上升的均线之上为牛市、在下降的均线之下为熊市、其余为震荡；
-  只用当天及以前的数据，次日起生效。
 - 数据和 1 分钟K线缓存放在同一个 `monitor.history.sqlite` 里（`kline_1h`、`funding`、`contract_list` 表）。
 
-#### 信号和盈亏
+#### 资金费率检验（已删除）
 
-- 每次资金费结算时，只看当时的「流动性前 N 名」（默认 100）：按结算前 7 天成交额排名，并要求结算前 24 小时成交额 ≥ 2000 万。
-- 资金费率换算成每 8 小时口径（费率 × 8 ÷ 结算间隔小时数），这样每 1 小时、4 小时结算的合约可以和其他合约比较。
-- 信号：费率从常态进入 ≤ −0.1% 或 ≥ +0.1%（约为常态 0.01% 的 10 倍），同一合约 72 小时内只取一次。
-- 结算后的下一根小时K线开盘进场，至少晚 1 小时，不会偷看。
-- 盈亏 = 价格盈亏 + 持仓期间每次结算的资金费 − 交易成本：
-  - 做多付正费率、收负费率，做空相反。正好在开仓或平仓那一刻结算的资金费只在对我们不利时计入；
-  - 成本按当时 24 小时成交额分档，和信号效果统计相同：≥5 亿 0.14%，1–5 亿 0.2%，2000 万–1 亿 0.3%，更低 0.5%；
-  - 小时K线内碰到止损按止损价成交，开盘就跳过止损价按开盘价成交；
-  - 持仓期间合约下架，按最后一根有成交的K线收盘价平仓。
-- 出场方式（共 6 种，第 1 种为主判据）：
-  1. 费率恢复正常（回到 −0.01% 到 +0.01% 之间）就在下一根小时K线开盘平仓，最多 3 天，止损 8%；
-  2. 固定持仓 8 小时、24 小时、3 天，止损 8%；
-  3. 费率恢复正常就平，最多 7 天，止损 15%；
-  4. 固定持仓 24 小时，不设止损。
+2026-11 做过一次「资金费率极端值」检验，2026-12 起主攻异动追踪，检验的代码和页面已删除，下载的数据保留。结论留在这里备查：
 
-#### 事先登记的假设和标准
-
-以下内容在第一次检验之前写定，看到结果后不再修改：
-
-| 假设 | 做法 | 预期 |
-|---|---|---|
-| F1 | 负费率极端 → 做多 | 空头回补，同时收资金费 |
-| F0 | 正费率极端 → 做空（对照组） | 不加确认的反向做空 |
-| F2 | 正费率极端且进场前 24 小时下跌 → 做空 | 多头拥挤且价格开始走弱 |
-| F3 | 顺着拥挤方向：正费率做多、负费率做空 | 费率回归但价格延续 |
-
-按主判据、扣成本并计入资金费后，同时满足以下条件才算「通过」：
-
-- 独立事件 ≥ 50（同一轮结算前后 1 小时内的多个合约算一次）；
-- 每笔平均 ≥ +0.3%（持仓更长，门槛比分钟级的 0.15% 高）；
-- 前后两段都赚、总盈利 ÷ 总亏损 ≥ 1.2、去掉最赚的 2 笔仍赚；
-- 牛市、熊市、震荡每段每笔不低于 −0.5%（不足 10 笔的阶段不判断）；
-- 逐笔累计的最大回撤不超过累计总收益。
-
-#### 第一次检验结果（2026-11-26）
-
-数据：2024-11-26 至 2026-11-26，684 个合约（164 个已下架），3079 个信号、2220 轮结算；牛市 / 熊市 / 震荡样本都有。
-按主判据（费率恢复正常就平，最多 3 天，止损 8%），扣成本并计入资金费：
+- 信号：每次结算时流动性前 100 名里，资金费率（按每 8 小时口径）从常态进入 ≤ −0.1% 或 ≥ +0.1%；下一根小时K线开盘进场；
+  盈亏计入价格、持仓期间的资金费和按成交额分档的成本。主判据是费率恢复正常就平，最多 3 天，止损 8%。
+- 数据：2024-11-26 至 2026-11-26，684 个合约（164 个已下架），3079 个信号。四个事先登记的假设全部未通过：
 
 | 假设 | 笔数 / 独立事件 | 每笔平均 | 价格 / 资金费 / 成本 | 前半 / 后半 | 结论 |
 |---|---|---|---|---|---|
@@ -899,41 +904,130 @@ node --test lib/signal-stats.test.mjs
 | F3 顺着拥挤方向 | 3075 / 2216 | −0.35% | +0.40% / −0.51% / −0.24% | −0.56% / −0.15% | 未通过 |
 
 反向做（F1）能收到资金费，但价格平均继续往不利方向走，抵消掉了；顺着做（F3）价格确实延续，但付出的资金费更多。
-6 种出场方式里也没有任何一种通过。已下架合约的信号明显更差（F1：仍在交易 +0.03%，已下架 −1.10%），只看活着的币会高估结果。
-
-#### 使用
-
-1. 「研究数据」填天数（默认 730 天），点 **下载 / 更新研究数据**。第一次全部合约约需 1–2 小时，期间页面行情不受影响。
-2. 「资金费率检验」点 **开始检验**，通常几秒到几十秒。可以切换出场方式、查看每种出场方式的对比和分组（行情阶段、费率极端程度、
-   结算间隔、同时拥挤的合约数、前 24 小时涨跌、流动性排名、后来是否下架）。
-3. 表中「价格 / 资金费 / 成本」分别是每笔平均的价格盈亏、资金费收支和扣掉的成本；「最大回撤 / 累计」按逐笔累计计算。
-
-#### 改动的文件
-
-| 文件 | 说明 |
-|---|---|
-| `market-service/src/dataset.rs` | 新增：合约全集（含已下架）、小时K线和资金费率下载、行情阶段 |
-| `market-service/src/study.rs` | 新增：资金费率信号、流动性排名、做多 / 做空和 6 种出场方式的模拟 |
-| `market-service/src/history.rs` | 新增 `kline_1h`、`contract_list` 表 |
-| `market-service/src/signals.rs` | 下载器支持小时K线 |
-| `market-service/src/routes.rs`、`main.rs` | 接入 `GET /api/dataset`、`POST /api/dataset/prepare`、`GET /api/study`、`POST /api/study/run`（需要服务器令牌） |
-| `app/api/dataset/**`、`app/api/study/**`、`lib/market-service-proxy.ts` | 本机代理接口 |
-| `lib/study-types.ts`、`lib/study-stats.ts` | 结果类型、假设、扣成本和通过标准 |
-| `app/markets/funding-study.tsx`、`use-study.ts` | 「中低频策略检验」面板 |
-
-测试：
-
-```bash
-cd market-service && cargo test -- dataset:: study::
-```
-
-```bash
-node --test lib/study-stats.test.mjs
-```
+另外 5 种出场方式也都没有通过。已下架合约的信号明显更差（F1：仍在交易 +0.03%，已下架 −1.10%），只看活着的币会高估结果。
 
 On the docs deployment at `/playground`, press **Run** (or ⌘/Ctrl+Enter) to
 execute a snippet. Switch languages with the tabs and load ready-made snippets
 from **Examples…**.
+
+### 异动体检
+
+思路：监控到一个币异动（比如几十秒内暴涨），先看这个币当时的其他指标，再判断值不值得追。
+告警确认后，后台马上给这条告警做一次「体检」，结果显示在监控中心的体检卡上，开了钉钉通知的话也附在推送末尾
+（推送最多等体检 20 秒，体检先完成就马上发）。
+
+六项指标，每项标「加分」（更值得顺着异动方向追）、「减分」或「中性」，取不到数据时标「缺数据」：
+
+| 指标 | 数据来源 | 加分 | 减分 |
+| --- | --- | --- | --- |
+| 成交量 | 告警窗口成交额 ÷ 平时 | ≥ 5 倍 | — |
+| 持仓量 | 币安 5 分钟持仓金额，告警前 15 分钟 | 增加 ≥ 1%（新资金进场） | 减少 ≥ 1%（主要是对手方平仓推动） |
+| 爆仓 | 本地强平存档，告警前 5 分钟 | — | 推动方向的爆仓 ≥ 5 万且 ≥ 窗口成交额的 20%（可能是被爆仓挤出来的） |
+| 资金费率 | 币安当前资金费率 | 对手方拥挤（上涨时 ≤ −0.05%） | 同方向拥挤（上涨时 ≥ +0.05%） |
+| 大盘 | BTC 告警前约 5 分钟涨跌 | 绝对值 < 0.3%（个币独立行情） | 同方向 ≥ 0.5%（跟着大盘走） |
+| 流动性 | 24 小时成交额 | ≥ 1 亿 | < 2000 万（滑点大） |
+
+下跌异动按空头方向对称判断。注意：
+
+- 这些标准是**经验规则，还没有用历史数据检验**，卡片和推送都写明了，只陈述加分和减分个数，不给买卖建议。
+  下一步会用历史数据算出「和这次相似的异动过去追进去的结果」，再决定哪些指标真正有用、标准怎么调整。
+- 爆仓数据来自程序自己记录的强平推送（实时存档），要覆盖告警前完整的 5 分钟：关闭存档（`PLAYGROUND_ARCHIVE=0`）或程序刚启动不到 5 分钟时，这一项显示「缺数据」。
+- 原始数字（`facts`）和判断一起存在告警记录里，留给以后回测。
+- 体检功能上线前的告警没有体检数据。
+
+后端 `market-service/src/checkup.rs`（取数、判断规则和测试），接在 `monitor.rs` 的告警确认之后；
+前端 `app/workbench/monitor/spike-checkup.tsx`、`lib/spike-checkup.ts`（含测试）。
+
+### 工作台的页面与约定（2026-12 参考 arb-bot 重做）
+
+按 `REFACTOR-PLAN.md` 分 6 个阶段把工作台从 Next.js 搬到 Rust 服务直接下发，旧的 Next 工作台已删除。
+
+```bash
+node scripts/start-rust-markets.mjs
+```
+
+脚本会自动找 cargo（PATH 里没有时去 `~/.cargo/bin` 和 `~/.rustup/toolchains` 找），终端里会打印「工作台：http://127.0.0.1:3000」。
+也可以只起 Rust 服务：在 `docs/playground` 目录下运行 `market-service` 编译出的程序，它会自己读 `.env`，默认本机模式、端口 3000。
+
+几条约定（参考 arb-bot）：
+
+- **令牌不用手动粘贴**：Rust 下发页面时把本机令牌嵌进去，页面只对本机地址（127.0.0.1 / localhost）提供；
+  本机接口要求请求发到本机地址、来源是本机页面或本机程序、令牌对上，挡住别的网站和 DNS 重绑定。服务重启后刷新页面即可。
+- **安全响应头**：所有响应不缓存、不许被别的页面嵌入、不猜内容类型、不带来源；页面只许加载自己的脚本和样式；开启 gzip。
+- **设置写错就不启动**：启动时一次性校验 `PLAYGROUND_*` 设置，写错的直接报错退出，不悄悄退回默认值。
+- **后台任务守护**：异动监控、雷达、存档、交易检查、信号补算任一崩溃，记下原因并在 5 秒后自动重启。
+  `GET /healthz` 如实反映状态（任务不在运行、异动监控进程离线、币安限频冷却中都返回 503 并写明原因），顶栏随时显示。
+- **限频冷却**：币安返回 429 时这一路请求暂停 30 秒，418（临时封禁）暂停 120 秒，冷却期间不再发请求，避免被封 IP。
+- **异动页**（第 3 阶段）：监控状态和今天的数字；最近告警的体检卡（可按方向筛选、只看加分多于减分），点开卡片就地看这个币的
+  走势（1 分钟 K 线）、持仓金额、最近 1 小时爆仓、资金费率和基差、盘口价差和 ±1% / ±2% 深度、流通市值和下一次解锁
+  （`GET /api/markets/coin`，后端一次算好，取不到的部分写明「没取到」）；实时雷达折叠在下面，展开才加载；全部异动记录可以隐藏。
+- **策略页**（第 3 阶段）：异动规则和交易保护规则都能在页面上改，保存前右边按草稿规则预估最近 24 小时会告警几次
+  （`POST /api/markets/background-monitor/preview`）；交易保护规则（`PUT /api/trading/limits`）模拟盘和实盘分开保存，
+  放宽保护要勾选确认，保存后立即对新开仓生效。
+- **持仓页**（第 4 阶段）：账户（权益、可用、今日已实现、浮动盈亏、累计和胜负笔数、今日亏损额度进度条）；交易保护（暂停 / 恢复、
+  对账结果、一键全平）；每笔持仓一张卡；累计已实现盈亏曲线；交易记录（服务端分页筛选 `GET /api/trading/records`，
+  隐藏 / 找回、不计入统计 `POST /api/trading/records`，详情里是订单、执行报告和盈亏核对）。平仓和一键全平先预览
+  （`POST /api/trading/close/preview`、`GET /api/trading/close-all/preview`，现拉盘口算预估成交价和预估盈亏）再确认；
+  实盘平仓手输币种名、一键全平手输「全平」，后端同样校验。确认期间不自动刷新；出错或结果未知就锁住按钮，核对后手动解锁。
+- **设置页**（第 4 阶段）：币安账号（模拟盘 / 实盘）、钉钉推送、测试下单（预览 → 确认）和后台服务状态。密钥输入框是密码框，
+  保存后清空，页面只显示是否已连接。表单骨架只画一次，定时刷新不会冲掉正在输入的内容。
+- **复盘页**（第 5 阶段）：统计都在后端 `market-service/src/review.rs` 算好，页面只显示，每块结论用大白话写在最上面、明细折叠。
+  - 异动信号统计（`GET /api/review/signals`）：历史扫描或实时告警的样本，按方向、成交额倍数、行情类型、成交额、成本筛选，
+    看各种出场方式扣成本后能不能「可信」地赚钱、异动之后的走势、按某个指标分组对比；页面里可以开始新的历史扫描。
+  - 告警影子记录（`GET /api/review/checkups`）：实时告警补算结果时把体检结论一起存进样本，按「哪项加分 / 减分」分组看之后
+    5 / 15 / 60 分钟的走势，和全部告警对比，检验体检规则准不准。少于 30 个样本只写「样本太少」。
+  - 成本校准（`GET /api/review/costs`）：真实成交的开仓滑点、平仓滑点（平仓单新记下发单前的最优价）和手续费，按现在的
+    24 小时成交额分档，和回测假设的 0.14% ~ 0.5% 对比。
+  - 持币集中度（点了才现查链上）和研究数据管理（更新、取消、删除）。
+- **金额不改成字符串传**：页面只传用户手填的金额、杠杆、百分比，只显示后端算好的数；发给交易所的数量和价格由后端按精度取整后再转字符串。
+- 页面代码在 `market-service/web/`：`js/util.js`（转义模板、数字和时间格式化，可在 Node 里测试）、`js/core.js`（请求、令牌、
+  差量更新）、`js/app.js`（页签、定时刷新、主题、令牌面板）、`js/charts.js`（手画的 SVG 小图表）、`js/pages/*.js`（各页签）。新增文件要在 `src/web.rs` 里登记。
+  `html` 模板插进去的值默认转义。调试构建直接读磁盘上的 `web/` 目录，改页面刷新浏览器即可。
+
+### 当前代码结构（2026-12 重构后）
+
+前面各节记录的是功能加入时的改动，其中的文件路径是当时的。2026-12 工作台搬到 Rust 服务后，对应关系如下。
+
+**页面 `market-service/web/`**（Rust 直接下发，新增文件要在 `src/web.rs` 里登记）
+
+| 位置 | 内容 |
+| --- | --- |
+| `index.html`、`style.css`、`theme.js` | 页面骨架、样式（明暗两套）、首屏前设置主题 |
+| `js/util.js`、`js/core.js`、`js/charts.js`、`js/app.js` | 转义模板和格式化（有 Node 测试）、请求和令牌、手画 SVG 图表、页签和定时刷新 |
+| `js/pages/spikes.js`、`strategy.js`、`positions.js`、`review.js`、`settings.js` | 五个页签 |
+
+旧路径 `app/workbench/xxx`、`app/markets/xxx` 和只给它们用的 `lib/*.ts`（行情代理、信号统计、交易类型等）都已删除；
+`app/` 和 `lib/` 里剩下的是代码运行器（`app/page.tsx`、`components/`、`lib/runners/` 等）和 Rust 用到的币种数据（`lib/*.json`）。
+
+**研究框架**：`research/` 只记录毛收益，扣成本和「可信」判断在 `review.rs` 统一做（复盘页用）。
+
+- `market-service/src/research/`：`fetcher.rs`（按节奏下载并缓存历史数据）、`dataset.rs`（小时级研究数据集）、
+  `signals.rs`（分钟级异动扫描）、`detectors.rs`（雷达和回测共用的探测规则）、
+  `exits.rs`（止损止盈和出场方式模拟）、`job.rs`（扫描、下载共用的任务状态：同一时间只跑一个，重启后显示为中断）。
+- `review.rs`：按成交额分档的成本、独立事件编号、前后两半、「可信」标准和分组（原来的 `lib/research-core.ts`、
+  `lib/signal-stats.ts` 搬过来的）、告警影子记录和成本校准，以后新的回测也复用这一套。
+- 原 `market-service/src/research.rs`（币种调研：市值、持币、解锁）改名为 `coins.rs`。
+
+**其余拆分的后端文件**（只移动代码，行为不变）
+
+| 文件 | 子模块 |
+| --- | --- |
+| `trading.rs` | `trading/settings.rs`（账户设置）、`records.rs`（交易记录结构）、`exchange.rs`（ccxt 下单接口）、`execute.rs`（开仓、平仓、到期检查）、`reconcile.rs`（对账和补全成交）、`guard.rs`、`overview.rs` |
+| `routes.rs` | `routes/market.rs`、`monitor.rs`、`orders.rs`、`research.rs` |
+| `radar.rs` | `radar/state.rs`（数据和解析）、`radar/snapshot.rs`（给页面的快照） |
+| `liquidation.rs` | `liquidation/loader.rs`（取数和缓存）、`liquidation/model.rs`（估算模型） |
+| `tokenomics.rs` | `tokenomics/events.rs`（解锁事件的解析与合并） |
+
+**公共行情请求**：`binance.rs` 原来只有一个 ccxt 客户端，所有公共请求排队一个个发，翻页下载历史时会拖慢监控和页面。
+现在有 4 个客户端轮流使用，不同请求可以同时等待币安返回。每个客户端各自限速，间隔放大到 4 × 50ms，
+所以合起来的请求速率上限和原来一样，不会更容易触发币安的频率限制。下单仍然用每个账号单独的客户端，按顺序发出。
+
+测试：
+
+```bash
+(cd market-service && cargo test)          # Rust：100 个
+node --test scripts/*.test.mjs market-service/web/js/*.test.mjs   # 前端：11 个（旧 Next 工作台的 57 个随模块一起删除，逻辑已在 Rust 里测）
+```
 
 ## Deploy with Docker (recommended for any shared/public host)
 

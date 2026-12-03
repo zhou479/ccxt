@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::env;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ccxt_pro::exchanges::binanceusdm::BinanceusdmCore;
 use ccxt_pro::{runtime::call_typed, Config, Value as ExchangeValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::now_ms;
 use crate::strategy::{turnover_baseline, Volume};
@@ -76,6 +77,7 @@ pub enum Endpoint {
     PremiumIndex,
     MarkKlines,
     OpenInterestHistory,
+    FundingInfo,
 }
 
 #[derive(Debug)]
@@ -85,17 +87,62 @@ pub enum UpstreamError {
     Unavailable,
 }
 
+/// 同时进行的公共请求数（ccxt 客户端个数）。一个客户端同一时间只能发一个请求，
+/// 多个客户端让慢请求（比如翻页下载历史）不再挡住监控和页面的请求。
+const CLIENTS: usize = 4;
+/// ccxt 对币安 U 本位合约的默认限速：每 50ms 一个请求权重令牌。
+const RATE_LIMIT_MS: i64 = 50;
+
 pub struct Binance {
-    rest: Mutex<BinanceusdmCore>,
+    /// 每个客户端各自限速，间隔放大 `CLIENTS` 倍，所以合起来的请求速率上限和原来单个客户端一样。
+    rest: Vec<Mutex<BinanceusdmCore>>,
+    /// 下一次从哪个客户端开始找空闲的，轮流使用，连续请求也会均匀分到各个客户端。
+    next: AtomicUsize,
     directory: Mutex<Option<Directory>>,
+    /// 限频冷却：碰到 429 / 418 后到这个时刻之前不再发请求。
+    cooldown: std::sync::Mutex<Cooldown>,
+}
+
+/// 限频冷却。币安对连续限频会直接封 IP（418），所以碰到一次就这一路请求整体停一会儿（参考 arb-bot 的做法）。
+#[derive(Default)]
+struct Cooldown {
+    until: i64,
+    /// 冷却过、还没记过「已恢复」。
+    pending_recovery: bool,
+}
+
+/// 没有 `Retry-After` 时的冷却时长：429（请求太多）30 秒，418（已被临时封禁）120 秒；最长 5 分钟。
+fn cooldown_ms(error: &ccxt_pro::ExchangeError) -> Option<i64> {
+    let banned = error.is("DDoSProtection") && !error.is("RateLimitExceeded") || error.message.contains("418") || error.message.contains("-1003");
+    if banned {
+        Some(120_000)
+    } else if error.is("RateLimitExceeded") || error.message.contains("429") {
+        Some(30_000)
+    } else {
+        None
+    }
+    .map(|ms: i64| ms.min(300_000))
 }
 
 impl Binance {
     pub fn new() -> Self {
         Self {
-            rest: Mutex::new(BinanceusdmCore::new(exchange_config().into_option())),
+            rest: (0..CLIENTS).map(|_| Mutex::new(BinanceusdmCore::new(exchange_config().into_option()))).collect(),
+            next: AtomicUsize::new(0),
+            cooldown: std::sync::Mutex::new(Cooldown::default()),
             directory: Mutex::new(None),
         }
+    }
+
+    /// 取一个客户端：从轮到的那个开始找空闲的，都在忙就排队等轮到的那个。
+    async fn client(&self) -> MutexGuard<'_, BinanceusdmCore> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % CLIENTS;
+        for offset in 0..CLIENTS {
+            if let Ok(client) = self.rest[(start + offset) % CLIENTS].try_lock() {
+                return client;
+            }
+        }
+        self.rest[start].lock().await
     }
 
     pub async fn get<T: serde::de::DeserializeOwned>(
@@ -103,7 +150,10 @@ impl Binance {
         endpoint: Endpoint,
         query: Value,
     ) -> Result<T, UpstreamError> {
-        let mut rest = self.rest.lock().await;
+        if self.cooldown_remaining_ms() > 0 {
+            return Err(UpstreamError::RateLimit);
+        }
+        let mut rest = self.client().await;
         let args = [ExchangeValue::from_json(&query)];
         let response = call_typed(async {
             match endpoint {
@@ -126,11 +176,15 @@ impl Binance {
                 Endpoint::PremiumIndex => rest.fapi_public_get_premium_index(&args).await,
                 Endpoint::MarkKlines => rest.fapi_public_get_mark_price_klines(&args).await,
                 Endpoint::OpenInterestHistory => rest.fapi_data_get_open_interest_hist(&args).await,
+                Endpoint::FundingInfo => rest.fapi_public_get_funding_info(&args).await,
             }
         })
         .await
         .map_err(|error| {
-            if error.is("RateLimitExceeded") {
+            if let Some(ms) = cooldown_ms(&error) {
+                self.start_cooldown(ms, &error.message);
+                UpstreamError::RateLimit
+            } else if error.is("RateLimitExceeded") {
                 UpstreamError::RateLimit
             } else if error.is("BadSymbol") {
                 UpstreamError::Missing
@@ -138,7 +192,36 @@ impl Binance {
                 UpstreamError::Unavailable
             }
         })?;
+        self.note_recovery();
         serde_json::from_value(response.to_json()).map_err(|_| UpstreamError::Unavailable)
+    }
+
+    /// 限频冷却还剩多少毫秒（0 表示没在冷却）。
+    pub fn cooldown_remaining_ms(&self) -> i64 {
+        self.cooldown.lock().map_or(0, |cooldown| (cooldown.until - now_ms()).max(0))
+    }
+
+    fn start_cooldown(&self, ms: i64, reason: &str) {
+        if let Ok(mut cooldown) = self.cooldown.lock() {
+            let until = now_ms() + ms;
+            if until > cooldown.until {
+                // 只在开始冷却时记一次日志。
+                if cooldown.until <= now_ms() {
+                    eprintln!("币安限频，暂停这一路请求 {} 秒：{}", ms / 1_000, reason.chars().take(160).collect::<String>());
+                }
+                cooldown.until = until;
+            }
+            cooldown.pending_recovery = true;
+        }
+    }
+
+    fn note_recovery(&self) {
+        if let Ok(mut cooldown) = self.cooldown.lock() {
+            if cooldown.pending_recovery && cooldown.until <= now_ms() {
+                cooldown.pending_recovery = false;
+                eprintln!("币安请求已恢复。");
+            }
+        }
     }
 
     pub async fn directory(&self, max_age_ms: i64) -> Result<Directory, UpstreamError> {
@@ -336,7 +419,10 @@ impl Binance {
 }
 
 fn exchange_config() -> Config {
-    let mut config = Config::new().timeout_ms(8_000).enable_rate_limit(true);
+    let mut config = Config::new()
+        .timeout_ms(8_000)
+        .enable_rate_limit(true)
+        .set_int("rateLimit", RATE_LIMIT_MS * CLIENTS as i64);
     if let Some(proxy) = outbound_proxy() {
         config = config.set_str("httpsProxy", &proxy);
     }
@@ -411,6 +497,46 @@ pub fn number(value: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_rate_limit_pauses_all_requests_until_the_cooldown_ends() {
+        use ccxt_pro::ExchangeError;
+        assert_eq!(cooldown_ms(&ExchangeError::new("RateLimitExceeded", "binanceusdm 429 Too Many Requests")), Some(30_000));
+        assert_eq!(cooldown_ms(&ExchangeError::new("DDoSProtection", "binanceusdm 418 I'm a teapot")), Some(120_000));
+        assert_eq!(cooldown_ms(&ExchangeError::new("ExchangeError", r#"{"code":-1003,"msg":"Way too many requests"}"#)), Some(120_000));
+        assert_eq!(cooldown_ms(&ExchangeError::new("BadSymbol", "Invalid symbol")), None);
+        let binance = Binance::new();
+        assert_eq!(binance.cooldown_remaining_ms(), 0);
+        binance.start_cooldown(30_000, "429");
+        assert!(binance.cooldown_remaining_ms() > 29_000);
+        // 冷却期间直接返回限频，不发请求。
+        assert!(matches!(binance.get::<Value>(Endpoint::Ticker, json!({})).await, Err(UpstreamError::RateLimit)));
+    }
+
+    #[tokio::test]
+    async fn requests_run_on_separate_clients_under_the_same_total_rate_limit() {
+        let binance = Binance::new();
+        // 每个客户端的限速间隔放大 CLIENTS 倍，合起来的请求速率上限不变。
+        for client in &binance.rest {
+            assert_eq!(client.lock().await.parent.exchange.rateLimit, ExchangeValue::Int(RATE_LIMIT_MS * CLIENTS as i64));
+        }
+        // 同时进行的请求各用一个客户端；都在忙时排队，有客户端空出来再继续。
+        let busy: Vec<_> = busy_clients(&binance).await;
+        assert_eq!(busy.len(), CLIENTS);
+        let waiting = tokio::time::timeout(Duration::from_millis(50), binance.client()).await;
+        assert!(waiting.is_err(), "all clients are busy");
+        drop(busy);
+        assert!(tokio::time::timeout(Duration::from_millis(50), binance.client()).await.is_ok());
+    }
+
+    async fn busy_clients(binance: &Binance) -> Vec<MutexGuard<'_, BinanceusdmCore>> {
+        let mut clients = Vec::new();
+        for _ in 0..CLIENTS {
+            clients.push(tokio::time::timeout(Duration::from_millis(50), binance.client()).await.expect("a free client"));
+        }
+        clients
+    }
 
     #[test]
     fn directory_keeps_only_trading_usdt_crypto_perpetuals() {

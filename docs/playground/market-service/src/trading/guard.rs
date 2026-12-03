@@ -3,7 +3,8 @@
 //! - 每日亏损：按北京时间当天平仓的交易计算已实现盈亏，手续费按普通用户 Taker 费率估算；
 //!   成交记录不完整时用记录的开平仓价估算，再不行就按触发止损估算（偏保守）。
 //! - 对账：把本地进行中的交易和币安账户里的实际持仓、普通挂单、条件单逐一比对。
-//!   止损单缺失是严重问题，会暂停开新仓；其他不一致只报警，交给人工处理。
+//!   持仓对不上（止损单缺失、数量不符、有不是策略开的持仓）是严重问题，会暂停开新仓；
+//!   挂单类的小问题（止盈单缺失、多出来的挂单）只报警，交给人工处理。
 
 use std::path::Path;
 
@@ -32,8 +33,14 @@ pub struct Pause {
     pub reason: String,
 }
 
+/// 读取暂停状态。文件存在但读不出来时按「已暂停」处理：宁可多停，也不能自动恢复开仓。
 pub fn load_pause(path: &Path) -> Option<Pause> {
-    std::fs::read(path).ok().and_then(|content| serde_json::from_slice(&content).ok())
+    let unreadable = || Pause { at: crate::now_ms(), reason: "暂停状态文件无法读取，按已暂停处理，请核对后点「恢复开仓」".into() };
+    match std::fs::read(path) {
+        Ok(content) => Some(serde_json::from_slice(&content).unwrap_or_else(|_| unreadable())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(unreadable()),
+    }
 }
 
 pub fn save_pause(path: &Path, pause: Option<&Pause>) -> crate::store::Result<()> {
@@ -51,8 +58,51 @@ pub fn beijing_day_start(now: i64) -> i64 {
     (now + BEIJING_OFFSET).div_euclid(DAY) * DAY - BEIJING_OFFSET
 }
 
-/// 一笔已结束交易的已实现盈亏（USDT，扣除估算手续费）。
+/// 一笔已结束交易的已实现盈亏（USDT，扣除手续费）。按交易所成交记录核对过的用核对结果，否则估算。
 pub fn realized_pnl(trade: &Trade) -> f64 {
+    if let Some(net) = trade.verification.as_ref().and_then(|verification| verification["net"].as_f64()) {
+        return net;
+    }
+    estimated_pnl(trade)
+}
+
+/// 按交易所成交记录核对一笔已平仓的交易：只认这笔的持仓方向、开平仓时间段内的成交，
+/// 开仓、平仓数量都要和记录对上（误差 0.1%），手续费必须是 USDT。对不上就不猜，返回原因。
+/// 资金费不在成交记录里，不计入。
+pub fn verify_fills(trade: &Trade, fills: &[Value], now: i64) -> Result<Value, String> {
+    let position_side = if trade.hedged { trade.side.position_side() } else { "BOTH" };
+    let closed = trade.closed_at.ok_or("交易还没结束")?;
+    let ours: Vec<&Value> = fills.iter().filter(|fill| {
+        fill["symbol"] == trade.symbol.as_str()
+            && fill["positionSide"].as_str().unwrap_or("BOTH") == position_side
+            && fill["time"].as_i64().is_some_and(|time| time >= trade.opened_at - 5_000 && time <= closed + 120_000)
+    }).collect();
+    if ours.iter().any(|fill| fill["commissionAsset"].as_str().is_some_and(|asset| asset != "USDT")) {
+        return Err("手续费不是 USDT 计的（可能开了 BNB 抵扣），算不准".into());
+    }
+    let entry_side = trade.side.entry().to_ascii_uppercase();
+    let (mut entry, mut exit, mut gross, mut fees) = (0.0, 0.0, 0.0, 0.0);
+    for fill in &ours {
+        let quantity = number(&fill["qty"]).unwrap_or(0.0);
+        if fill["side"].as_str() == Some(entry_side.as_str()) { entry += quantity } else { exit += quantity }
+        gross += number(&fill["realizedPnl"]).unwrap_or(0.0);
+        fees += number(&fill["commission"]).unwrap_or(0.0);
+    }
+    let close_enough = |a: f64, b: f64| (a - b).abs() <= b.abs().max(a.abs()) * 0.001;
+    if entry <= 0.0 || !close_enough(entry, exit) || !close_enough(entry, trade.amount) {
+        return Err(format!("成交数量对不上（开仓 {entry}、平仓 {exit}、记录 {}）", trade.amount));
+    }
+    let net = gross - fees;
+    let estimated = estimated_pnl(trade);
+    let round = |value: f64| (value * 10_000.0).round() / 10_000.0;
+    Ok(json!({
+        "at": now, "net": round(net), "gross": round(gross), "fees": round(fees),
+        "estimated": round(estimated), "diff": round(net - estimated), "fills": ours.len(),
+    }))
+}
+
+/// 按本地记录估算的已实现盈亏（手续费按普通用户 Taker 费率估）。
+pub fn estimated_pnl(trade: &Trade) -> f64 {
     let (mut entry_filled, mut entry_quote, mut exit_filled, mut exit_quote) = (0.0, 0.0, 0.0, 0.0);
     for order in &trade.orders {
         let Some(execution) = order.execution.as_ref().filter(|e| e.filled > 0.0 && e.quote > 0.0) else { continue };
@@ -81,6 +131,16 @@ pub fn realized_pnl(trade: &Trade) -> f64 {
     -(trade.notional * trade.stop_loss_percent / 100.0) - 2.0 * fee(trade.notional)
 }
 
+/// 按 `exit` 价平掉 `amount` 的预估盈亏（扣估算的开平仓手续费）。开仓价不知道时为 None。
+pub fn close_estimate(trade: &Trade, exit: f64, amount: f64) -> Option<f64> {
+    let entry = trade.entry_price?;
+    let fee = |price: f64| price * amount * TAKER_FEE_RATE;
+    Some((exit - entry) * amount * trade.side.sign() - fee(entry) - fee(exit))
+}
+
+/// 实盘一键全平要手输的确认词。
+pub const CLOSE_ALL_CONFIRMATION: &str = "全平";
+
 /// `since` 之后平仓的交易合计亏了多少（USDT，赚钱时为 0）。
 pub fn loss_since<'a>(trades: impl IntoIterator<Item = &'a Trade>, since: i64) -> f64 {
     let total: f64 = trades
@@ -101,6 +161,48 @@ pub fn cooldown_remaining<'a>(trades: impl IntoIterator<Item = &'a Trade>, symbo
         .map(|closed| closed + cooldown - now)
         .filter(|rest| *rest > 0)
         .max()
+}
+
+/// 连续这么多笔交易异常就自动暂停开新仓。
+pub const BREAKER_STREAK: usize = 3;
+
+/// 从最近一笔往前数，连续异常了几笔。没成交、开仓前就被拒的不算数（跳过），正常的一笔会打断连续。
+pub fn abnormal_streak(trades: &[Trade]) -> usize {
+    let mut sorted: Vec<&Trade> = trades.iter().collect();
+    sorted.sort_by_key(|trade| std::cmp::Reverse(trade.opened_at));
+    let mut streak = 0;
+    for trade in sorted {
+        if trade.abnormal.is_some() {
+            streak += 1;
+        } else if trade.status == "unfilled" || (trade.status == "failed" && trade.entry_price.is_none()) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    streak
+}
+
+/// 执行报告：下单前的最优价、限价和按盘口算的预估均价，对比实际成交均价；滑点为正表示比参考价差。
+#[allow(clippy::too_many_arguments)]
+pub fn execution_report(side: Side, best: f64, limit: f64, expected: f64, fill: f64, quoted_at: i64, filled_at: i64, done_at: i64) -> Value {
+    let worse = |reference: f64| ((fill / reference - 1.0) * 100.0 * side.sign() * 10_000.0).round() / 10_000.0;
+    json!({
+        "bestPrice": best,
+        "limitPrice": limit,
+        "expectedPrice": expected,
+        "fillPrice": fill,
+        "slippageVsBestPercent": worse(best),
+        "slippageVsExpectedPercent": worse(expected),
+        "quoteToFillMs": filled_at - quoted_at,
+        "totalMs": done_at - quoted_at,
+    })
+}
+
+/// 数字去掉多余的 0：`1.50` → `1.5`，`2.0` → `2`。
+pub fn trim_number(value: f64) -> String {
+    let text = format!("{value:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// 切换逐仓时，这些错误表示「已经是逐仓」。
@@ -186,7 +288,7 @@ pub fn reconcile(trades: &[Trade], positions: &[Value], orders: &[Value], algos:
         }
         let issue = |level, kind, message: String| Issue { level, kind, symbol: symbol.clone(), position_side: side.clone(), message };
         if (held - trade.amount).abs() > trade.amount * AMOUNT_TOLERANCE {
-            issues.push(issue("warning", "amount", format!("{symbol} 交易所持仓 {held}，本地记录 {}。", trade.amount)));
+            issues.push(issue("critical", "amount", format!("{symbol} 交易所持仓 {held}，本地记录 {}，已暂停开新仓，请核对。", trade.amount)));
         }
         let own: Vec<&&Value> = pending.iter().filter(|order| text(&order["symbol"]) == symbol && text(&order["positionSide"]) == side).collect();
         let has_take = own.iter().any(|order| order_type(order).contains("TAKE_PROFIT"));
@@ -202,7 +304,7 @@ pub fn reconcile(trades: &[Trade], positions: &[Value], orders: &[Value], algos:
         let (symbol, side) = (text(&row["symbol"]).to_owned(), text(&row["positionSide"]).to_owned());
         if number(&row["positionAmt"]).unwrap_or(0.0).abs() > 0.0 && !tracked.contains(&(symbol.clone(), side.clone())) {
             issues.push(Issue {
-                level: "warning", kind: "untracked-position", message: format!("{symbol} 有不是策略开的持仓（{side}），可能是手动下的单。"),
+                level: "critical", kind: "untracked-position", message: format!("{symbol} 有不是策略开的持仓（{side}），可能是手动下的单；处理掉之前暂停开新仓。"),
                 symbol, position_side: side,
             });
         }
@@ -348,6 +450,54 @@ mod tests {
     }
 
     #[test]
+    fn closed_trades_are_verified_against_exchange_fills() {
+        let closed = trade(json!({"amount": 2.0, "openedAt": 1_000, "closedAt": 5_000,
+            "orders": [order("entry", 2.0, 200.0), order("exit", 2.0, 198.0)]}));
+        let fill = |side: &str, qty: &str, pnl: &str, fee: &str, time: i64| json!({"symbol": "BTCUSDT", "positionSide": "LONG",
+            "side": side, "qty": qty, "realizedPnl": pnl, "commission": fee, "commissionAsset": "USDT", "time": time});
+        let fills = vec![fill("BUY", "1.2", "0", "0.06", 1_100), fill("BUY", "0.8", "0", "0.04", 1_200), fill("SELL", "2", "-2", "0.099", 4_900),
+            // 别的方向、别的时间段的成交不算。
+            json!({"symbol": "BTCUSDT", "positionSide": "SHORT", "side": "SELL", "qty": "5", "realizedPnl": "9", "commission": "1", "commissionAsset": "USDT", "time": 2_000}),
+            fill("BUY", "3", "0", "0.1", 900_000)];
+        let verification = verify_fills(&closed, &fills, 9).unwrap();
+        assert_eq!((verification["net"].as_f64(), verification["fees"].as_f64(), verification["fills"].as_u64()), (Some(-2.199), Some(0.199), Some(3)));
+        let mut verified = closed.clone();
+        verified.verification = Some(verification);
+        // 核对过的交易，每日亏损按交易所的实际数字算。
+        assert_eq!(realized_pnl(&verified), -2.199);
+        // 数量对不上、手续费不是 USDT：不猜。
+        assert!(verify_fills(&closed, &fills[..2], 9).unwrap_err().contains("对不上"));
+        let mut bnb = fills.clone();
+        bnb[0]["commissionAsset"] = json!("BNB");
+        assert!(verify_fills(&closed, &bnb, 9).unwrap_err().contains("BNB"));
+    }
+
+    #[test]
+    fn three_abnormal_trades_in_a_row_trip_the_breaker() {
+        let abnormal = |id: &str, at: i64| trade(json!({"id": id, "openedAt": at, "abnormal": "开仓结果未知", "status": "checking"}));
+        let normal = trade(json!({"id": "n", "openedAt": 1, "entryPrice": 100.0}));
+        let unfilled = trade(json!({"id": "u", "openedAt": 4, "status": "unfilled"}));
+        let rejected = trade(json!({"id": "r", "openedAt": 6, "status": "failed"}));
+        // 没成交、被拒的跳过，不打断连续。
+        let trades = [normal.clone(), abnormal("a", 2), abnormal("b", 3), unfilled, abnormal("c", 5), rejected];
+        assert_eq!(abnormal_streak(&trades), 3);
+        // 中间有一笔正常的，连续就断了。
+        let broken = [abnormal("a", 2), trade(json!({"id": "m", "openedAt": 3, "entryPrice": 100.0})), abnormal("c", 5)];
+        assert_eq!(abnormal_streak(&broken), 1);
+    }
+
+    #[test]
+    fn execution_reports_measure_slippage_against_the_quote() {
+        // 做多：最优卖价 100、预估 100.2，实际 100.5，比最优价差 0.5%，比预估差约 0.2994%。
+        let report = execution_report(Side::Long, 100.0, 101.0, 100.2, 100.5, 1_000, 1_400, 2_000);
+        assert_eq!(report["slippageVsBestPercent"], 0.5);
+        assert_eq!(report["slippageVsExpectedPercent"], 0.2994);
+        assert_eq!((report["quoteToFillMs"].as_i64(), report["totalMs"].as_i64()), (Some(400), Some(1_000)));
+        // 做空：卖出价低于最优买价才是差。
+        assert_eq!(execution_report(Side::Short, 100.0, 99.0, 99.9, 99.5, 0, 0, 0)["slippageVsBestPercent"], 0.5);
+    }
+
+    #[test]
     fn a_pause_survives_on_disk_until_cleared() {
         let path = std::env::temp_dir().join(format!("guard-{}.json", uuid::Uuid::new_v4()));
         assert_eq!(load_pause(&path), None);
@@ -357,5 +507,9 @@ mod tests {
         save_pause(&path, None).unwrap();
         save_pause(&path, None).unwrap();
         assert_eq!(load_pause(&path), None);
+        // 文件损坏时按已暂停处理。
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(load_pause(&path).unwrap().reason.contains("无法读取"));
+        std::fs::remove_file(&path).unwrap();
     }
 }

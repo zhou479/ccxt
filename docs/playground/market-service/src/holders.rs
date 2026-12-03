@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::binance::number;
 use crate::markets::{Cache, Instrument, MarketError, Markets, Snapshot};
 use crate::now_ms;
-use crate::research::{positive, Research};
+use crate::coins::{positive, Research};
 
 const LIMIT: usize = 200;
 const FREE_BSC_LIMIT: usize = 100;

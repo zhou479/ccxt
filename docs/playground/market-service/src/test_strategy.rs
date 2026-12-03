@@ -24,10 +24,13 @@ pub struct Request {
     pub stop_loss_percent: f64,
     pub take_profit_percent: f64,
     pub hold_minutes: u64,
+    /// 实盘下单时手输的币种名（二次确认）。
+    #[serde(default)]
+    pub confirm: Option<String>,
 }
 
 impl Request {
-    pub fn intent(self) -> OrderIntent {
+    pub fn intent(&self) -> OrderIntent {
         let note = match self.direction {
             Side::Long => "手动指定做多",
             Side::Short => "手动指定做空",

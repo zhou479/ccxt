@@ -36,8 +36,35 @@ impl Message {
     }
 
     fn text(&self) -> String {
-        format!("{}\n{}", self.title, self.lines.join("\n"))
+        mask_secrets(&format!("{}\n{}", self.title, self.lines.join("\n")))
     }
+}
+
+/// 同一编号的消息多久内只发一次（例如同一笔交易的「平仓未完成」不会每 5 秒发一条）。
+const DUPLICATE_WINDOW_MS: i64 = 30 * 60_000;
+
+/// 发送前把 32 位以上的十六进制串（可能是密钥、签名、地址）换成 `***`。
+fn mask_secrets(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, output: &mut String| {
+        if run.len() >= 32 {
+            output.push_str("***");
+        } else {
+            output.push_str(run);
+        }
+        run.clear();
+    };
+    for character in text.chars() {
+        if character.is_ascii_hexdigit() {
+            run.push(character);
+        } else {
+            flush(&mut run, &mut output);
+            output.push(character);
+        }
+    }
+    flush(&mut run, &mut output);
+    output
 }
 
 #[derive(Default)]
@@ -164,7 +191,7 @@ impl Notifier {
             {
                 recent.attempts.pop_front();
             }
-            recent.ids.retain(|_, last_attempt| *last_attempt > cutoff);
+            recent.ids.retain(|_, last_attempt| *last_attempt > now - DUPLICATE_WINDOW_MS);
             if message
                 .id
                 .as_ref()
@@ -340,6 +367,7 @@ pub fn format_event(event: &Value) -> Option<Message> {
                 lines.push(label);
             }
             lines.push(format!("涨跌预测：{direction}"));
+            lines.extend(crate::checkup::summary_lines(&event["context"]["checkup"]));
             Some(Message {
                 title: format!("【{MARKET_SPIKE_NAME}】{symbol} {level} 级告警"),
                 lines,
@@ -362,6 +390,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_hex_strings_are_masked_before_sending() {
+        let key = "a".repeat(64);
+        assert_eq!(mask_secrets(&format!("密钥 {key} 结束")), "密钥 *** 结束");
+        // 普通数字、订单号、短十六进制不动。
+        assert_eq!(mask_secrets("BTCUSDT 价格 101000.5 · 订单 9876543210"), "BTCUSDT 价格 101000.5 · 订单 9876543210");
+        assert_eq!(mask_secrets("0xabc123"), "0xabc123");
+    }
+
+    #[test]
     fn uses_the_strategy_name_for_alerts_and_a_plain_title_for_test_messages() {
         let alert = format_event(&json!({
             "kind": "market-spike", "symbol": "BTCUSDT", "time": 1_700_000_000_000_i64,
@@ -372,6 +409,18 @@ mod tests {
             alert.text().lines().next(),
             Some("【异动监控策略】BTCUSDT 2 级告警")
         );
+
+        // 有体检结果时附在消息末尾。
+        let checkup = crate::checkup::report(&crate::checkup::Facts::default(), false);
+        let with_checkup = format_event(&json!({
+            "kind": "market-spike", "symbol": "BTCUSDT", "time": 1_700_000_000_000_i64,
+            "level": 1, "seconds": 30, "previous": 100, "price": 95, "change": -5, "threshold": -5,
+            "context": {"checkup": checkup},
+        }))
+        .unwrap();
+        let text = with_checkup.text();
+        assert!(text.contains("体检：加分 0 · 减分 0（经验判断，还没用历史数据检验）"));
+        assert!(text.ends_with("· 流动性【缺数据】没有取到 24 小时成交额"));
 
         let test = format_event(&json!({"kind": "test"})).unwrap();
         assert_eq!(test.text(), "钉钉推送测试\n交易策略通知已连通。");

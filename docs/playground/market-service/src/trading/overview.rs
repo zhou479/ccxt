@@ -78,7 +78,7 @@ pub fn positions(rows: &[Value], active: &[Trade]) -> Vec<Value> {
 pub fn pnl_summary(trades: &[Trade], day_start: i64) -> Value {
     let mut finished: Vec<(&Trade, i64, f64)> = trades
         .iter()
-        .filter(|trade| matches!(trade.status.as_str(), "closed" | "failed") && has_entry(trade))
+        .filter(|trade| matches!(trade.status.as_str(), "closed" | "failed") && has_entry(trade) && !trade.excluded)
         .filter_map(|trade| trade.closed_at.map(|closed| (trade, closed, realized_pnl(trade))))
         .collect();
     finished.sort_by_key(|(_, closed, _)| *closed);

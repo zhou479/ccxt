@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, resolve } from "node:path";
 import { loadEnvFile } from "node:process";
 import { createInterface } from "node:readline";
 
@@ -9,20 +10,25 @@ for (const file of [".env.local", ".env"]) {
   if (existsSync(file)) loadEnvFile(file);
 }
 
-const marketService = resolve("market-service");
+// 用真实路径：market-service 是符号链接时，cargo 也能按相对路径找到上面的 rust/ 依赖。
+const marketService = existsSync("market-service") ? realpathSync("market-service") : resolve("market-service");
 const manifest = resolve(marketService, "Cargo.toml");
 const target = resolve(marketService, "target");
+// 用法：
+//   node scripts/start-rust-markets.mjs                     只起 Rust 服务：量化工作台 http://127.0.0.1:3000
+//   node scripts/start-rust-markets.mjs --with-playground   另外起 Next 代码运行器（默认 http://127.0.0.1:3001）
+//   node scripts/start-rust-markets.mjs --production        对外部署：只起 Next 代码运行器，不起 Rust、不碰本机设置
+// （--monitor-only 是旧写法，和不带参数一样。）
 const production = process.argv[2] === "--production";
-const monitorOnly = process.argv[2] === "--monitor-only";
-const appPort = process.env.PLAYGROUND_PORT || process.env.PORT || "3000";
+const withPlayground = process.argv[2] === "--with-playground";
+const workbenchPort = process.env.PLAYGROUND_WORKBENCH_PORT || "3000";
+const appPort = process.env.PLAYGROUND_PORT || process.env.PORT || (production ? "3000" : "3001");
 const children = new Set();
 const stopping = new AbortController();
 const windows = process.platform === "win32";
 const executable = `playground-market-service${windows ? ".exe" : ""}`;
 
 async function selectBackend() {
-  if (production) return resolve(marketService, "bin", executable);
-
   const platform = `${process.platform}-${process.arch}`;
   const prebuilt = resolve(marketService, "bin", platform, executable);
   if (process.env.PLAYGROUND_BUILD_RUST !== "1" && existsSync(prebuilt)) {
@@ -67,7 +73,33 @@ function buildRust() {
       RUSTC: rustc,
     } }).done;
   }
-  return start("cargo", args).done;
+  const found = findCargo();
+  if (!found) {
+    throw new Error("找不到可用的 cargo。请先安装 Rust（https://rustup.rs），或把 Rust 工具链的 bin 目录加进 PATH。");
+  }
+  return start(found.program, args, { env: found.env }).done;
+}
+
+/** 找一个能用的 cargo：先看 PATH，再看 ~/.cargo/bin 和 ~/.rustup/toolchains 下的工具链（stable 优先）。 */
+function findCargo() {
+  if (spawnSync("cargo", ["--version"], { stdio: "ignore" }).status === 0) return { program: "cargo", env: process.env };
+  const home = homedir();
+  const toolchains = resolve(home, ".rustup", "toolchains");
+  const directories = [resolve(home, ".cargo", "bin")];
+  if (existsSync(toolchains)) {
+    const names = readdirSync(toolchains).sort((a, b) => Number(b.startsWith("stable")) - Number(a.startsWith("stable")));
+    directories.push(...names.map((name) => resolve(toolchains, name, "bin")));
+  }
+  for (const directory of directories) {
+    const program = resolve(directory, windows ? "cargo.exe" : "cargo");
+    if (!existsSync(program)) continue;
+    const env = { ...process.env, PATH: `${directory}${delimiter}${process.env.PATH ?? ""}` };
+    if (spawnSync(program, ["--version"], { stdio: "ignore", env }).status === 0) {
+      console.log(`使用 ${directory} 里的 Rust 工具链。`);
+      return { program, env };
+    }
+  }
+  return null;
 }
 
 function start(program, args, { env = process.env, readAddress = false } = {}) {
@@ -126,29 +158,42 @@ function stop() {
 
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
-try {
-  const binary = await selectBackend();
-  stopping.signal.throwIfAborted();
-  const noProxy = [process.env.no_proxy ?? process.env.NO_PROXY, "127.0.0.1", "::1"].filter(Boolean).join(",");
-  const env = { ...process.env, NO_PROXY: noProxy, no_proxy: noProxy,
-    PLAYGROUND_LOCAL_SETTINGS: production ? "0" : "1",
-    PLAYGROUND_MARKET_SERVICE_TOKEN: production ? "" : randomBytes(32).toString("hex"),
-  };
-  const backend = start(binary, [], {
-    env: { ...env, PLAYGROUND_MARKET_SERVICE_BIND: "127.0.0.1:0" }, readAddress: true,
-  });
-  const backendExit = backend.done.then(({ code }) => { throw new Error(`Rust 行情服务已退出（${code ?? "signal"}）。`); });
-  const backendUrl = await ready(backend.child.stdout, backendExit);
-  stopping.signal.throwIfAborted();
-  console.log(`Rust 行情服务已启动（${backendUrl}）。`);
-  if (monitorOnly) {
-    await backendExit;
-  } else {
-    const args = ["node_modules/next/dist/bin/next", production ? "start" : "dev",
-      "--hostname", production ? "0.0.0.0" : "127.0.0.1", "--port", appPort];
-    const next = start(process.execPath, args, { env: { ...env, PLAYGROUND_MARKET_SERVICE_URL: backendUrl } });
-    const outcome = await Promise.race([next.done, backendExit]);
+
+function startPlayground(env) {
+  const args = ["node_modules/next/dist/bin/next", production ? "start" : "dev",
+    "--hostname", production ? "0.0.0.0" : "127.0.0.1", "--port", appPort];
+  const next = start(process.execPath, args, { env });
+  if (!production) console.log(`代码运行器：http://127.0.0.1:${appPort}`);
+  return next.done.then((outcome) => {
     if (outcome.code !== 0 && !stopping.signal.aborted) throw new Error("Next.js 已异常退出。");
+    return outcome;
+  });
+}
+
+try {
+  if (production) {
+    // 对外部署只提供代码运行器；量化工作台、下单和本机设置都只在本机模式下有。
+    await startPlayground(process.env);
+  } else {
+    const binary = await selectBackend();
+    stopping.signal.throwIfAborted();
+    const noProxy = [process.env.no_proxy ?? process.env.NO_PROXY, "127.0.0.1", "::1"].filter(Boolean).join(",");
+    const env = { ...process.env, NO_PROXY: noProxy, no_proxy: noProxy,
+      PLAYGROUND_LOCAL_SETTINGS: "1",
+      PLAYGROUND_MARKET_SERVICE_TOKEN: randomBytes(32).toString("hex"),
+    };
+    // 量化工作台的页面和接口都由 Rust 直接提供，固定在 3000（PLAYGROUND_WORKBENCH_PORT 可改）。
+    const backend = start(binary, [], {
+      env: { ...env, PLAYGROUND_MARKET_SERVICE_BIND: `127.0.0.1:${workbenchPort}` }, readAddress: true,
+    });
+    const backendExit = backend.done.then(({ code }) => { throw new Error(`Rust 行情服务已退出（${code ?? "signal"}）。`); });
+    const backendUrl = await ready(backend.child.stdout, backendExit);
+    stopping.signal.throwIfAborted();
+    if (withPlayground) {
+      await Promise.race([startPlayground({ ...process.env, NEXT_PUBLIC_WORKBENCH_URL: backendUrl }), backendExit]);
+    } else {
+      await backendExit;
+    }
   }
 } catch (error) {
   if (!stopping.signal.aborted) {

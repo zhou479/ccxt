@@ -19,7 +19,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::binance::{number, Endpoint};
 use crate::history::{History, Kind, Liquidation};
 use crate::now_ms;
-use crate::signals::Fetcher;
+use crate::research::fetcher::Fetcher;
 
 const MINUTE: i64 = 60_000;
 const SNAPSHOT_MS: i64 = 5 * MINUTE;
@@ -28,7 +28,7 @@ const BACKFILL_EVERY: Duration = Duration::from_secs(6 * 3600);
 const BACKFILL_START_MS: i64 = 2 * 86_400_000;
 /// Archive requests are paced slower than scans, so both can run at once within Binance's limits.
 const ARCHIVE_GAP: Duration = Duration::from_millis(1_200);
-const LIQUIDATION_STREAM: &str = "wss://fstream.binance.com/market/ws/!forceOrder@arr";
+pub(crate) const LIQUIDATION_STREAM: &str = "wss://fstream.binance.com/market/ws/!forceOrder@arr";
 /// Binance pings about every three minutes; a quiet connection beyond this is treated as dead.
 const STREAM_IDLE: Duration = Duration::from_secs(300);
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
@@ -165,7 +165,7 @@ async fn liquidations(history: &History, mut stop: watch::Receiver<bool>) {
     }
 }
 
-fn parse_liquidation(text: &str) -> Option<Liquidation> {
+pub(crate) fn parse_liquidation(text: &str) -> Option<Liquidation> {
     let event: Value = serde_json::from_str(text).ok()?;
     if event["e"] != "forceOrder" {
         return None;

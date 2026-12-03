@@ -15,6 +15,8 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use crate::binance::{number, outbound_proxy, Binance, Contract, VOLUME_DELAY_MS};
+use crate::checkup;
+use crate::history::History;
 use crate::notifications::{format_event, Notifier};
 use crate::now_ms;
 use crate::store::{Delivery, Result, Store};
@@ -24,6 +26,8 @@ use crate::strategy::{
 
 const CHECK_LIMIT: usize = 100;
 const CHECK_CONCURRENCY: usize = 2;
+/// 同时进行的告警体检数（每次体检要等几秒强平存档落库）。
+const CONTEXT_CONCURRENCY: usize = 3;
 const MAX_QUEUE_AGE: i64 = 15_000;
 const MAX_WATCHES: usize = 20;
 const WATCH_DURATION: i64 = 3_600_000;
@@ -77,6 +81,8 @@ struct Monitor {
     store: Arc<Store>,
     binance: Arc<Binance>,
     notifier: Arc<Notifier>,
+    /// 读取告警前的强平记录；没有本地历史库时为 None。
+    history: Option<Arc<History>>,
     owner: String,
     rule: Rule,
     version: i64,
@@ -85,13 +91,15 @@ struct Monitor {
     checks: JoinSet<(Check, Volume)>,
     watches: HashMap<String, Watch>,
     contexts: JoinSet<(String, Value)>,
-    context_queue: VecDeque<(String, String, i64)>,
+    /// 等待体检的告警：告警 id 和告警内容。
+    context_queue: VecDeque<(String, Value)>,
 }
 
 pub async fn supervise(
     store: Arc<Store>,
     binance: Arc<Binance>,
     notifier: Arc<Notifier>,
+    history: Option<Arc<History>>,
     mut stop: watch::Receiver<bool>,
 ) {
     while !*stop.borrow() {
@@ -100,6 +108,7 @@ pub async fn supervise(
             binance: Arc::clone(&binance),
             owner: Uuid::new_v4().to_string(),
             notifier: Arc::clone(&notifier),
+            history: history.clone(),
             rule: Rule::default(),
             version: 0,
             windows: HashMap::new(),
@@ -235,19 +244,28 @@ impl Monitor {
                     if let Some(Ok((check, volume))) = task { self.settle(check, Some(volume), "unavailable")?; }
                 }
                 task = self.contexts.join_next(), if !self.contexts.is_empty() => {
-                    if let Some(Ok((id, context))) = task { self.store.save_context(&id, &context)?; }
+                    if let Some(Ok((id, context))) = task { self.store.save_context(&id, &context, now_ms())?; }
                 }
                 delivery = deliveries.join_next(), if !deliveries.is_empty() => {
                     if let Some(Ok((job, status))) = delivery { self.store.finish_delivery(&job, status, now_ms())?; }
                 }
             }
             self.drain_checks()?;
-            if self.contexts.is_empty() {
-                if let Some((id, symbol, time)) = self.context_queue.pop_front() {
-                    let binance = Arc::clone(&self.binance);
-                    self.contexts
-                        .spawn(async move { (id, json!(binance.ratios(&symbol, time).await)) });
-                }
+            while self.contexts.len() < CONTEXT_CONCURRENCY {
+                let Some((id, event)) = self.context_queue.pop_front() else {
+                    break;
+                };
+                let binance = Arc::clone(&self.binance);
+                let history = self.history.clone();
+                self.contexts.spawn(async move {
+                    let symbol = event["symbol"].as_str().unwrap_or_default().to_owned();
+                    let time = event["time"].as_i64().unwrap_or_default();
+                    let (ratios, facts) =
+                        tokio::join!(binance.ratios(&symbol, time), checkup::gather(&binance, history, &event));
+                    let mut context = json!(ratios);
+                    context["checkup"] = checkup::report(&facts, event["change"].as_f64().unwrap_or_default() > 0.0);
+                    (id, context)
+                });
             }
         }
         while let Some(Ok((job, status))) = deliveries.join_next().await {
@@ -455,9 +473,9 @@ impl Monitor {
             self.start_watch(symbol, time)?;
             self.store.finish_signal(&id, &self.owner)?;
             if self.context_queue.len() < CHECK_LIMIT {
-                self.context_queue.push_back((id, symbol.to_owned(), time));
+                self.context_queue.push_back((id, event));
             } else {
-                self.store.save_context(&id, &json!("queue-skipped"))?;
+                self.store.save_context(&id, &json!("queue-skipped"), now_ms())?;
             }
         }
         Ok(())
@@ -547,7 +565,7 @@ impl Monitor {
 }
 
 const MARKET_HOST: &str = "fstream.binance.com";
-const MARKET_STREAM: &str = "wss://fstream.binance.com/market/ws/!miniTicker@arr";
+pub(crate) const MARKET_STREAM: &str = "wss://fstream.binance.com/market/ws/!miniTicker@arr";
 const MAX_MARKET_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) type MarketSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -651,7 +669,7 @@ fn no_proxy_market_host() -> bool {
         })
 }
 
-async fn next_market_frame(socket: &mut MarketSocket) -> Option<Vec<Value>> {
+pub(crate) async fn next_market_frame(socket: &mut MarketSocket) -> Option<Vec<Value>> {
     while let Some(frame) = socket.next().await {
         match frame.ok()? {
             Message::Text(text) => {
@@ -667,7 +685,7 @@ async fn next_market_frame(socket: &mut MarketSocket) -> Option<Vec<Value>> {
     None
 }
 
-fn ticker_sample(raw: &Value, now: i64) -> Option<(String, Sample)> {
+pub(crate) fn ticker_sample(raw: &Value, now: i64) -> Option<(String, Sample)> {
     if raw["e"] != "24hrMiniTicker" || raw["st"].as_i64() == Some(2) {
         return None;
     }

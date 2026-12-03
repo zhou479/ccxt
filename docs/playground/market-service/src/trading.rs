@@ -9,11 +9,17 @@
 //! - `demo`：币安模拟盘（Demo Trading，demo-fapi.binance.com），使用模拟盘 API Key。
 //! - `live`：币安实盘，必须额外设置确认变量，单笔金额上限默认更低。
 
+mod exchange;
+mod execute;
 mod guard;
 mod overview;
+mod reconcile;
+mod records;
+mod settings;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,14 +30,17 @@ use ccxt_pro::{runtime::call_typed, Config, Value as ExchangeValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{watch, Mutex, MutexGuard, RwLock};
 use uuid::Uuid;
 
 use crate::binance::{number, outbound_proxy, Binance};
 use crate::notifications::{Message, Notifier};
 use crate::now_ms;
 use crate::store::Store;
+use exchange::*;
 use guard::Pause;
+pub use records::*;
+pub use settings::*;
 
 pub const LIVE_CONFIRMATION: &str = "YES_I_UNDERSTAND_REAL_MONEY";
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -42,329 +51,12 @@ pub(crate) const HISTORY_LIMIT: i64 = 100;
 const RECONCILE_INTERVAL_MS: i64 = 60_000;
 /// 总览页的账户资金和持仓缓存这么久，避免每次刷新都请求币安。
 const OVERVIEW_CACHE_MS: i64 = 10_000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    Off,
-    Demo,
-    Live,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Side {
-    Long,
-    Short,
-}
-
-impl Side {
-    fn entry(self) -> &'static str {
-        match self {
-            Side::Long => "buy",
-            Side::Short => "sell",
-        }
-    }
-
-    fn exit(self) -> &'static str {
-        match self {
-            Side::Long => "sell",
-            Side::Short => "buy",
-        }
-    }
-
-    fn position_side(self) -> &'static str {
-        match self {
-            Side::Long => "LONG",
-            Side::Short => "SHORT",
-        }
-    }
-
-    fn opposite(self) -> Self {
-        match self {
-            Side::Long => Side::Short,
-            Side::Short => Side::Long,
-        }
-    }
-
-    /// +1 for long, -1 for short: the sign of profit per unit of price increase.
-    fn sign(self) -> f64 {
-        match self {
-            Side::Long => 1.0,
-            Side::Short => -1.0,
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AccountConfig {
-    mode: Mode,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    api_key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    secret: String,
-    #[serde(default)]
-    confirm_live: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "lowercase")]
-pub enum AccountChange {
-    Login {
-        #[serde(flatten)]
-        config: AccountConfig,
-    },
-    Logout {
-        #[serde(rename = "accountRevision")]
-        account_revision: String,
-    },
-}
-
-pub struct Settings {
-    pub mode: Mode,
-    pub max_notional: f64,
-    pub max_open_trades: usize,
-    pub max_leverage: u32,
-    /// 北京时间当天已实现亏损达到这个金额（USDT）就暂停开新仓。
-    pub daily_loss_limit: f64,
-    /// 开仓前把合约切换为逐仓，每笔交易的亏损只限于自己的保证金。
-    pub isolated_margin: bool,
-    /// 同一个币平仓后多少分钟内不再开仓，0 表示不冷却。
-    pub symbol_cooldown_minutes: f64,
-    /// Why trading is unavailable even though a mode was requested.
-    pub problem: Option<String>,
-    api_key: String,
-    secret: String,
-}
-
-impl Settings {
-    pub fn from_env() -> Self {
-        Self::from_lookup(|key| std::env::var(key).ok().filter(|value| !value.trim().is_empty()))
-    }
-
-    pub fn load(path: &Path) -> Self {
-        match std::fs::read(path) {
-            Ok(content) => match serde_json::from_slice::<AccountConfig>(&content) {
-                Ok(account) => Self::from_account(&account),
-                Err(_) => Self::unreadable_account(),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::from_env(),
-            Err(_) => Self::unreadable_account(),
-        }
-    }
-
-    fn unreadable_account() -> Self {
-        let mut settings = Self::from_lookup(|_| None);
-        settings.problem = Some("无法读取保存的币安账号设置，请重新配置。".into());
-        settings
-    }
-
-    fn from_account(account: &AccountConfig) -> Self {
-        Self::from_lookup(|key| match key {
-            "PLAYGROUND_TRADING_MODE" => Some(match account.mode {
-                Mode::Off => "off",
-                Mode::Demo => "demo",
-                Mode::Live => "live",
-            }.into()),
-            "BINANCE_DEMO_API_KEY" | "BINANCE_API_KEY" => Some(account.api_key.clone()).filter(|key| !key.is_empty()),
-            "BINANCE_DEMO_API_SECRET" | "BINANCE_API_SECRET" => Some(account.secret.clone()).filter(|secret| !secret.is_empty()),
-            "PLAYGROUND_LIVE_TRADING_CONFIRM" => account.confirm_live.then(|| LIVE_CONFIRMATION.into()),
-            _ => std::env::var(key).ok(),
-        })
-    }
-
-    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
-        let requested = get("PLAYGROUND_TRADING_MODE")
-            .map(|mode| mode.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| "off".into());
-        let (mode, key_name, secret_name, default_notional, default_daily_loss) = match requested.as_str() {
-            "demo" => (Mode::Demo, "BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET", 200.0, 100.0),
-            "live" => (Mode::Live, "BINANCE_API_KEY", "BINANCE_API_SECRET", 20.0, 10.0),
-            _ => (Mode::Off, "", "", 0.0, 0.0),
-        };
-        let positive = |name: &str, fallback: f64| {
-            get(name)
-                .and_then(|value| value.trim().parse::<f64>().ok())
-                .filter(|value| value.is_finite() && *value > 0.0)
-                .unwrap_or(fallback)
-        };
-        let mut settings = Self {
-            mode,
-            max_notional: positive("PLAYGROUND_MAX_ORDER_NOTIONAL", default_notional),
-            max_open_trades: positive("PLAYGROUND_MAX_OPEN_TRADES", 3.0) as usize,
-            max_leverage: (positive("PLAYGROUND_MAX_LEVERAGE", 5.0) as u32).clamp(1, 20),
-            daily_loss_limit: positive("PLAYGROUND_DAILY_LOSS_LIMIT", default_daily_loss),
-            isolated_margin: get("PLAYGROUND_MARGIN_MODE").is_none_or(|mode| !mode.trim().eq_ignore_ascii_case("cross")),
-            symbol_cooldown_minutes: get("PLAYGROUND_SYMBOL_COOLDOWN_MINUTES")
-                .and_then(|value| value.trim().parse::<f64>().ok())
-                .filter(|value| value.is_finite() && *value >= 0.0)
-                .unwrap_or(30.0),
-            problem: None,
-            api_key: String::new(),
-            secret: String::new(),
-        };
-        if mode == Mode::Off {
-            if requested != "off" {
-                settings.problem = Some(format!(
-                    "PLAYGROUND_TRADING_MODE={requested} 无效，只能是 off、demo 或 live。"
-                ));
-            }
-            return settings;
-        }
-        match (get(key_name), get(secret_name)) {
-            (Some(key), Some(secret)) => {
-                settings.api_key = key.trim().to_owned();
-                settings.secret = secret.trim().to_owned();
-            }
-            _ => settings.problem = Some(format!("缺少 {key_name} 或 {secret_name}。")),
-        }
-        if mode == Mode::Live && get("PLAYGROUND_LIVE_TRADING_CONFIRM").as_deref() != Some(LIVE_CONFIRMATION) {
-            settings.problem = Some(format!(
-                "实盘需要设置 PLAYGROUND_LIVE_TRADING_CONFIRM={LIVE_CONFIRMATION}。"
-            ));
-        }
-        settings
-    }
-
-    fn enabled(&self) -> bool {
-        self.mode != Mode::Off && self.problem.is_none()
-    }
-}
-
-/// What a strategy asks the execution engine to do. Strategies never talk to the
-/// exchange directly; adding a strategy means producing one of these.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrderIntent {
-    pub strategy_id: String,
-    pub strategy_name: String,
-    /// Binance contract id, e.g. `BTCUSDT`.
-    pub symbol: String,
-    pub side: Side,
-    /// Position size in USDT at entry.
-    pub notional: f64,
-    pub leverage: u32,
-    /// Price distance from entry, in percent (e.g. 1.5 means 1.5%).
-    pub stop_loss_percent: f64,
-    pub take_profit_percent: f64,
-    pub max_hold_seconds: u64,
-    pub note: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Execution {
-    pub filled: f64,
-    pub quote: f64,
-}
-
-impl Execution {
-    fn average(&self) -> f64 {
-        self.quote / self.filled
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TradeOrder {
-    /// entry | stop-loss | take-profit | exit
-    pub kind: String,
-    pub side: String,
-    pub amount: f64,
-    pub trigger_price: Option<f64>,
-    pub exchange_id: Option<String>,
-    pub average: Option<f64>,
-    pub execution: Option<Execution>,
-    /// placed | filled | canceled | triggered | failed
-    pub status: String,
-    pub error: Option<String>,
-    pub time: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Trade {
-    pub id: String,
-    pub strategy: StrategyRef,
-    pub mode: Mode,
-    pub symbol: String,
-    pub unified_symbol: String,
-    pub side: Side,
-    #[serde(default)]
-    pub hedged: bool,
-    #[serde(default)]
-    account_fingerprint: Option<String>,
-    pub amount: f64,
-    pub notional: f64,
-    pub leverage: u32,
-    pub entry_price: Option<f64>,
-    pub stop_loss: Option<f64>,
-    pub take_profit: Option<f64>,
-    pub stop_loss_percent: f64,
-    pub take_profit_percent: f64,
-    pub deadline: i64,
-    /// opening | open | closing | closed | failed
-    pub status: String,
-    pub opened_at: i64,
-    pub closed_at: Option<i64>,
-    pub exit_price: Option<f64>,
-    pub exit_reason: Option<String>,
-    pub error: Option<String>,
-    pub note: String,
-    pub orders: Vec<TradeOrder>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct StrategyRef {
-    pub id: String,
-    pub name: String,
-}
-
-impl Trade {
-    fn to_value(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
-    }
-
-    fn public_value(&self) -> Value {
-        public_trade(self.to_value())
-    }
-
-    fn order_id(&self, kind: &str) -> Option<String> {
-        self.orders
-            .iter()
-            .rev()
-            .find(|order| order.kind == kind && order.status == "placed")
-            .and_then(|order| order.exchange_id.clone())
-    }
-
-    fn mark_order(&mut self, kind: &str, status: &str) {
-        if let Some(order) = self
-            .orders
-            .iter_mut()
-            .rev()
-            .find(|order| order.kind == kind && order.status == "placed")
-        {
-            order.status = status.into();
-        }
-    }
-
-    fn order_needs_execution(&self, order: &TradeOrder) -> bool {
-        order.execution.is_none() && order.exchange_id.is_some()
-            && matches!(order.status.as_str(), "filled" | "triggered" | "placed")
-            && (matches!(order.kind.as_str(), "entry" | "exit")
-                || matches!(self.status.as_str(), "closed" | "failed"))
-    }
-}
-
-type TradeResult<T> = Result<T, String>;
-
-fn public_trade(mut trade: Value) -> Value {
-    if let Some(record) = trade.as_object_mut() {
-        record.remove("accountFingerprint");
-    }
-    trade
-}
+/// 用户操作最多等后台检查这么久，还没轮到就回「正忙」，不排队。
+const BUSY_WAIT: Duration = Duration::from_secs(3);
+/// 交易台上已有操作在跑（返回 409）。
+pub const BUSY: &str = "交易台正忙（有下单、平仓或后台检查在进行），请几秒后再试。";
+/// 服务正在停止（返回 503）。
+pub const SHUTTING_DOWN: &str = "服务正在停止，不再接受新的下单或平仓。";
 
 struct Account {
     settings: Settings,
@@ -402,13 +94,20 @@ pub struct Trader {
     overview_cache: Mutex<Option<(i64, Value, Value)>>,
     /// Serializes submit / close / periodic checks so one trade is never handled twice.
     operations: Mutex<()>,
+    /// 收到停止信号后置位：不再开始新的用户操作。
+    shutting_down: AtomicBool,
+    /// 熔断只数这个时刻之后开的交易（启动时刻，或上次「恢复开仓」的时刻）。
+    breaker_since: Mutex<i64>,
     balance: Mutex<Option<(i64, Value)>>,
     execution_attempts: Mutex<HashMap<String, i64>>,
+    /// 盈亏事后核对的尝试次数和上次时间。
+    verify_attempts: Mutex<HashMap<String, (u32, i64)>>,
 }
 
 impl Trader {
     pub fn new(settings: Settings, store: Arc<Store>, market_data: Arc<Binance>, notifier: Arc<Notifier>) -> Self {
         let guard_path = store.trading_guard_path();
+        let settings = settings.with_saved_limits(&SavedLimits::load(&store.trading_limits_path()));
         Self {
             account: RwLock::new(Account::new(settings)),
             pause: Mutex::new(guard::load_pause(&guard_path)),
@@ -421,13 +120,31 @@ impl Trader {
             last_reconcile: Mutex::new(0),
             overview_cache: Mutex::new(None),
             operations: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            breaker_since: Mutex::new(now_ms()),
             balance: Mutex::new(None),
             execution_attempts: Mutex::new(HashMap::new()),
+            verify_attempts: Mutex::new(HashMap::new()),
         }
     }
 
+    /// 用户发起的操作（下单、平仓、一键全平、改账号……）拿交易台的锁：停机中直接拒绝；
+    /// 后台检查正在跑时最多等 [`BUSY_WAIT`]，还没轮到就返回 [`BUSY`]，不排队、不重试。
+    pub(super) async fn begin_operation(&self) -> TradeResult<MutexGuard<'_, ()>> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(SHUTTING_DOWN.into());
+        }
+        tokio::time::timeout(BUSY_WAIT, self.operations.lock()).await.map_err(|_| BUSY.to_owned())
+    }
+
+    /// 停机：先拒绝新的用户操作，再等进行中的操作做完（最多 `timeout`）。做完返回 true。
+    pub async fn drain(&self, timeout: Duration) -> bool {
+        self.shutting_down.store(true, Ordering::Release);
+        tokio::time::timeout(timeout, self.operations.lock()).await.is_ok()
+    }
+
     pub async fn change_account(&self, change: AccountChange) -> TradeResult<()> {
-        let _operation = self.operations.lock().await;
+        let _operation = self.begin_operation().await?;
         let mut account = self.account.write().await;
         let config = match change {
             AccountChange::Login { mut config } => {
@@ -453,7 +170,7 @@ impl Trader {
                 }
             }
         };
-        let settings = Settings::from_account(&config);
+        let settings = Settings::from_account(&config).with_saved_limits(&SavedLimits::load(&self.store.trading_limits_path()));
         if let Some(problem) = &settings.problem {
             return Err(problem.clone());
         }
@@ -470,6 +187,32 @@ impl Trader {
         *account = next;
         self.invalidate_balance().await;
         Ok(())
+    }
+
+    /// 修改交易保护规则（当前模式）。放宽了保护（上限调高、冷却调短、滑点调大）又没确认时不保存，
+    /// 返回 `{saved: false, loosened: [...]}`；收紧随时生效。保存后立即对新开仓生效，进行中的交易不受影响。
+    pub async fn update_limits(&self, limits: Limits, confirmed: bool) -> TradeResult<Value> {
+        let _operation = self.begin_operation().await?;
+        limits.validate()?;
+        let mut account = self.account.write().await;
+        let mode = account.settings.mode;
+        if mode == Mode::Off || !account.settings.enabled() {
+            return Err("先在「设置」里登录币安账号，再改交易保护规则。".into());
+        }
+        let loosened = limits.loosened(&account.settings.limits());
+        if !loosened.is_empty() && !confirmed {
+            return Ok(json!({"saved": false, "loosened": loosened}));
+        }
+        let path = self.store.trading_limits_path();
+        let mut saved = SavedLimits::load(&path);
+        match mode {
+            Mode::Demo => saved.demo = Some(limits),
+            Mode::Live => saved.live = Some(limits),
+            Mode::Off => {}
+        }
+        crate::store::write_private_json(&path, &saved).map_err(|_| "无法保存交易保护规则。")?;
+        account.settings.apply_limits(&limits);
+        Ok(json!({"saved": true, "loosened": loosened, "limits": limits}))
     }
 
     /// Account summary and recent trades for the page.
@@ -490,6 +233,7 @@ impl Trader {
                 "dailyLossLimit": settings.daily_loss_limit,
                 "isolatedMargin": settings.isolated_margin,
                 "symbolCooldownMinutes": settings.symbol_cooldown_minutes,
+                "maxSlippagePercent": settings.max_slippage_percent,
             },
             "guard": self.guard_status(&account).await,
             "balance": self.balance(account.exchange.as_ref()).await,
@@ -497,9 +241,47 @@ impl Trader {
         })
     }
 
-    pub async fn delete_finished_trades(&self, ids: &[String]) -> crate::store::Result<bool> {
-        let _operation = self.operations.lock().await;
-        self.store.delete_finished_trades(ids)
+    /// 交易记录分页（服务端分页、筛选），不含账户指纹。
+    pub async fn records(&self, status: &str, mode: &str, hidden: bool, page: i64, per_page: i64) -> TradeResult<Value> {
+        let per_page = per_page.clamp(1, 100);
+        let (rows, total) = self.store.trades_page(status, mode, hidden, page.max(1), per_page)
+            .map_err(|_| "无法读取下单记录。")?;
+        let pages = ((total + per_page - 1) / per_page).max(1);
+        // 已结束、开过仓的交易附上净盈亏（核对过的用交易所实际数字），页面不用自己算。
+        let rows: Vec<Value> = rows.into_iter().map(|row| {
+            let mut value = public_trade(row.clone());
+            if let Ok(trade) = serde_json::from_value::<Trade>(row) {
+                if matches!(trade.status.as_str(), "closed" | "failed") && trade.entry_price.is_some() {
+                    value["pnl"] = json!((guard::realized_pnl(&trade) * 10_000.0).round() / 10_000.0);
+                    value["pnlVerified"] = json!(trade.verification.as_ref().is_some_and(|verification| verification["net"].is_number()));
+                }
+            }
+            value
+        }).collect();
+        Ok(json!({
+            "rows": rows,
+            "total": total, "page": page.clamp(1, pages), "pages": pages, "perPage": per_page,
+        }))
+    }
+
+    /// 改交易记录的标记：hide / restore（隐藏、找回）、exclude / include（不计入统计、恢复计入）。
+    /// 只能改已结束的交易；风控（每日亏损、熔断）不受这些标记影响。
+    pub async fn mark_records(&self, action: &str, ids: &[String]) -> TradeResult<bool> {
+        let (field, value) = match action {
+            "hide" => ("hidden", true),
+            "restore" => ("hidden", false),
+            "exclude" => ("excluded", true),
+            "include" => ("excluded", false),
+            _ => return Err("不认识的操作。".into()),
+        };
+        let _operation = self.begin_operation().await?;
+        self.store.mark_finished_trades(ids, field, value).map_err(|_| "无法修改下单记录。".into())
+    }
+
+    /// 隐藏已结束的交易（页面上的「删除」）。返回 false 表示里面有进行中的交易。
+    pub async fn delete_finished_trades(&self, ids: &[String]) -> TradeResult<bool> {
+        let _operation = self.begin_operation().await?;
+        self.store.delete_finished_trades(ids).map_err(|_| "无法删除下单记录。".into())
     }
 
     async fn balance(&self, exchange: Option<&Mutex<BinanceusdmCore>>) -> Value {
@@ -539,350 +321,6 @@ impl Trader {
         };
         *cache = Some((now_ms(), value.clone()));
         value
-    }
-
-    /// Places a trade for a strategy: risk checks, market entry, exchange-side
-    /// stop-loss and take-profit. Returns the stored trade.
-    pub async fn submit(&self, intent: OrderIntent, account_revision: Uuid) -> TradeResult<Value> {
-        let _operation = self.operations.lock().await;
-        let account = self.account.read().await;
-        if account_revision != account.revision {
-            return Err("币安账号设置已更新，请核对当前账号后重新确认下单。".into());
-        }
-        let settings = &account.settings;
-        let Some(exchange) = &account.exchange else {
-            return Err(settings
-                .problem
-                .clone()
-                .unwrap_or_else(|| "交易未开启，请在「账号设置」中连接币安。".into()));
-        };
-        Self::check_intent(settings, &intent)?;
-        if let Some(reason) = self.entry_block(&account).await {
-            return Err(reason);
-        }
-        let cooldown = (settings.symbol_cooldown_minutes * 60_000.0) as i64;
-        if cooldown > 0 {
-            let recent = self.account_trades_since(&account, now_ms() - cooldown);
-            if let Some(rest) = guard::cooldown_remaining(&recent, &intent.symbol, now_ms(), cooldown) {
-                return Err(format!(
-                    "{} 上一笔交易刚平仓，冷却中，还要等约 {} 分钟（PLAYGROUND_SYMBOL_COOLDOWN_MINUTES）。",
-                    intent.symbol,
-                    (rest + 59_999) / 60_000
-                ));
-            }
-        }
-        let active = self.store.active_trades().map_err(|_| "无法读取进行中的交易。")?;
-        let account_trades = active.iter().filter(|trade| trade["mode"] == json!(settings.mode)
-            && account.matches_key(trade["accountFingerprint"].as_str()));
-        if account_trades.clone().count() >= settings.max_open_trades {
-            return Err(format!(
-                "进行中的交易已达上限 {} 笔（PLAYGROUND_MAX_OPEN_TRADES）。",
-                settings.max_open_trades
-            ));
-        }
-        if account_trades.clone().any(|trade| blocks_entry(trade, &intent)) {
-            return Err(format!("{} 已有同方向或旧单向持仓的策略交易。", intent.symbol));
-        }
-        let contract = self
-            .market_data
-            .contract(&intent.symbol)
-            .await
-            .map_err(|_| "无法读取币安合约列表，请稍后重试。")?
-            .ok_or_else(|| format!("{} 不是可交易的币安 USDT 永续合约。", intent.symbol))?;
-        let unified = format!("{}/{}:{}", contract.base, contract.quote, contract.quote);
-
-        let mut core = exchange.lock().await;
-        call_typed(core.load_markets(&[ExchangeValue::Bool(false)]))
-            .await
-            .map_err(|error| format!("加载交易所市场失败：{}", readable(&error)))?;
-        let market = ccxt_pro::get_value(&core.markets, &ExchangeValue::from(unified.as_str())).to_json();
-        if market.is_null() {
-            return Err(format!("交易客户端中找不到 {unified}。"));
-        }
-
-        require_hedge_mode(&mut core).await?;
-        let positions = position_rows(&mut core, &intent.symbol).await?;
-        if position_value(&positions, &intent.symbol, intent.side.position_side(), "positionAmt").abs() > 0.0 {
-            return Err(format!(
-                "{} 在交易所已有同方向持仓，本次不下单。",
-                intent.symbol
-            ));
-        }
-        let opposite = intent.side.opposite().position_side();
-        let opposite_orders = check_open_orders(&mut core, &intent.symbol, intent.side).await?;
-        let shared_leverage = account_trades.clone().any(|trade| trade["symbol"] == intent.symbol.as_str())
-            || position_value(&positions, &intent.symbol, opposite, "positionAmt").abs() > 0.0
-            || opposite_orders;
-        let mark = mark_price(&mut core, &intent.symbol).await?;
-        let amount = order_amount(&core, &unified, &market, intent.notional, mark)?;
-
-        if settings.isolated_margin {
-            set_isolated_margin(&mut core, &intent.symbol).await?;
-        }
-        set_entry_leverage(&mut core, &intent, shared_leverage).await?;
-
-        let now = now_ms();
-        let mut trade = Trade {
-            id: Uuid::new_v4().to_string(),
-            strategy: StrategyRef {
-                id: intent.strategy_id.clone(),
-                name: intent.strategy_name.clone(),
-            },
-            mode: settings.mode,
-            symbol: intent.symbol.clone(),
-            unified_symbol: unified.clone(),
-            side: intent.side,
-            hedged: true,
-            account_fingerprint: account.fingerprint.clone(),
-            amount,
-            notional: amount * mark,
-            leverage: intent.leverage,
-            entry_price: None,
-            stop_loss: None,
-            take_profit: None,
-            stop_loss_percent: intent.stop_loss_percent,
-            take_profit_percent: intent.take_profit_percent,
-            deadline: now + intent.max_hold_seconds as i64 * 1_000,
-            status: "opening".into(),
-            opened_at: now,
-            closed_at: None,
-            exit_price: None,
-            exit_reason: None,
-            error: None,
-            note: intent.note.clone(),
-            orders: Vec::new(),
-        };
-        self.save(&trade)?;
-
-        let client_id = format!("pg-{}", Uuid::new_v4().simple());
-        let entry = place(
-            &mut core,
-            &unified,
-            intent.side.entry(),
-            amount,
-            json!({"newClientOrderId": &client_id[..client_id.len().min(36)], "positionSide": intent.side.position_side()}),
-        )
-        .await;
-        let entry = match entry {
-            Ok(order) => order,
-            Err(error) => {
-                trade.status = "failed".into();
-                trade.error = Some(format!("开仓失败：{error}"));
-                trade.closed_at = Some(now_ms());
-                trade.orders.push(failed_order("entry", intent.side.entry(), amount, None, &error));
-                self.save(&trade)?;
-                let mut lines = guard::trade_lines(&trade);
-                lines.push(format!("错误：{error}"));
-                self.notify("【开仓失败】", lines, format!("entry-failed:{}", trade.id));
-                return Err(trade.error.clone().unwrap_or_default());
-            }
-        };
-        let entry_record = order_record("entry", intent.side.entry(), amount, None, &entry, "filled");
-        let entry_price = match entry_record.average {
-            Some(price) => price,
-            None => position_rows(&mut core, &intent.symbol).await.ok()
-                .map(|rows| position_value(&rows, &intent.symbol, intent.side.position_side(), "entryPrice"))
-                .filter(|price| *price > 0.0).unwrap_or(mark),
-        };
-        let amount = entry_record.execution.as_ref().map_or(amount, |execution| execution.filled);
-        trade.entry_price = entry_record.average;
-        if let Some(execution) = &entry_record.execution {
-            trade.amount = execution.filled;
-            trade.notional = execution.quote;
-        }
-        trade.orders.push(entry_record);
-        let sign = intent.side.sign();
-        let stop_loss = entry_price * (1.0 - sign * intent.stop_loss_percent / 100.0);
-        let take_profit = entry_price * (1.0 + sign * intent.take_profit_percent / 100.0);
-        trade.stop_loss = Some(stop_loss);
-        trade.take_profit = Some(take_profit);
-        trade.status = "open".into();
-        self.save(&trade)?;
-
-        // Protect the position on the exchange so it survives a crash of this service.
-        let mut protection_error = None;
-        for (kind, key, price) in [
-            ("stop-loss", "stopLossPrice", stop_loss),
-            ("take-profit", "takeProfitPrice", take_profit),
-        ] {
-            let params = json!({key: price, "positionSide": intent.side.position_side(), "workingType": "MARK_PRICE"});
-            match place(&mut core, &unified, intent.side.exit(), amount, params).await {
-                Ok(order) => trade
-                    .orders
-                    .push(order_record(kind, intent.side.exit(), amount, Some(price), &order, "placed")),
-                Err(error) => {
-                    trade
-                        .orders
-                        .push(failed_order(kind, intent.side.exit(), amount, Some(price), &error));
-                    protection_error = Some(format!("{kind} 条件单下单失败：{error}"));
-                    break;
-                }
-            }
-        }
-        self.save(&trade)?;
-        if let Some(error) = protection_error {
-            // Never leave an unprotected position behind.
-            self.close_locked(&mut core, &mut trade, "保护单失败，已市价平仓").await;
-            if trade.status == "closed" {
-                trade.status = "failed".into();
-            }
-            trade.error = Some(trade.error.as_ref().map_or_else(|| error.clone(), |close| format!("{error}；{close}")));
-            self.save(&trade)?;
-            return Err(error);
-        }
-        drop(core);
-        self.invalidate_balance().await;
-        self.notify("【开仓】", guard::trade_lines(&trade), format!("open:{}", trade.id));
-        Ok(trade.public_value())
-    }
-
-    fn check_intent(settings: &Settings, intent: &OrderIntent) -> TradeResult<()> {
-        if !intent.notional.is_finite() || intent.notional <= 0.0 {
-            return Err("下单金额必须大于 0。".into());
-        }
-        if intent.notional > settings.max_notional {
-            return Err(format!(
-                "下单金额 {} USDT 超过单笔上限 {} USDT（PLAYGROUND_MAX_ORDER_NOTIONAL）。",
-                intent.notional, settings.max_notional
-            ));
-        }
-        if intent.leverage < 1 || intent.leverage > settings.max_leverage {
-            return Err(format!("杠杆必须在 1 到 {} 倍之间。", settings.max_leverage));
-        }
-        if !(0.1..=20.0).contains(&intent.stop_loss_percent) {
-            return Err("止损幅度必须在 0.1% 到 20% 之间。".into());
-        }
-        // The stop must trigger before liquidation; keep a margin below 1/leverage.
-        if intent.stop_loss_percent >= 80.0 / intent.leverage as f64 {
-            return Err(format!(
-                "{} 倍杠杆下止损幅度必须小于 {:.2}%，否则可能先被强平。",
-                intent.leverage,
-                80.0 / intent.leverage as f64
-            ));
-        }
-        if !(0.1..=50.0).contains(&intent.take_profit_percent) {
-            return Err("止盈幅度必须在 0.1% 到 50% 之间。".into());
-        }
-        if !(60..=86_400).contains(&intent.max_hold_seconds) {
-            return Err("最长持仓时间必须在 1 分钟到 24 小时之间。".into());
-        }
-        if !crate::routes::valid_symbol(&intent.symbol) {
-            return Err("交易对格式无效。".into());
-        }
-        Ok(())
-    }
-
-    /// Manually closes one open trade at market.
-    pub async fn close(&self, id: &str) -> TradeResult<Value> {
-        let _operation = self.operations.lock().await;
-        let account = self.account.read().await;
-        let Some(exchange) = &account.exchange else {
-            return Err("交易未开启。".into());
-        };
-        let mut trade = self.load(id)?;
-        if trade.mode != account.settings.mode || !account.matches_key(trade.account_fingerprint.as_deref()) {
-            return Err("请用这笔交易原来的账户处理平仓。".into());
-        }
-        if !matches!(trade.status.as_str(), "opening" | "open" | "closing") {
-            return Err("这笔交易已经结束。".into());
-        }
-        let mut core = exchange.lock().await;
-        self.close_locked(&mut core, &mut trade, "手动平仓").await;
-        drop(core);
-        self.invalidate_balance().await;
-        if trade.status == "closing" {
-            return Err(trade.error.unwrap_or_else(|| "平仓尚未完成。".into()));
-        }
-        Ok(trade.public_value())
-    }
-
-    /// One pass over active trades: detect exchange-side exits and close expired trades.
-    pub async fn check(&self) {
-        let _operation = self.operations.lock().await;
-        let account = self.account.read().await;
-        let Some(exchange) = &account.exchange else {
-            return;
-        };
-        let Ok(active) = self.store.active_trades() else {
-            return;
-        };
-        for row in active {
-            let Ok(mut trade) = serde_json::from_value::<Trade>(row) else {
-                continue;
-            };
-            if trade.mode != account.settings.mode || !account.matches_key(trade.account_fingerprint.as_deref()) {
-                // A trade from the other account cannot be managed with these keys.
-                continue;
-            }
-            let mut core = exchange.lock().await;
-            let Ok(position) = trade_position(&mut core, &trade).await else {
-                continue;
-            };
-            if position.abs() == 0.0 {
-                if trade.status == "opening" && trade.orders.is_empty() {
-                    trade.status = "failed".into();
-                    trade.error = Some("服务在开仓过程中中断，交易所没有对应持仓。".into());
-                    trade.closed_at = Some(now_ms());
-                    let _ = self.save(&trade);
-                    continue;
-                }
-                self.finish_exchange_exit(&mut core, &mut trade).await;
-            } else if trade.status == "closing" || now_ms() >= trade.deadline {
-                self.close_locked(&mut core, &mut trade, "持仓到期，市价平仓").await;
-            }
-        }
-        drop(_operation);
-    }
-
-    /// The position is gone: one of the protective orders fired (or it was closed by hand).
-    async fn finish_exchange_exit(&self, core: &mut BinanceusdmCore, trade: &mut Trade) {
-        cancel_trigger(core, trade, "stop-loss").await;
-        cancel_trigger(core, trade, "take-profit").await;
-        trade.status = "closed".into();
-        trade.exit_reason = Some("仓位已在交易所平掉（来源待核实）".into());
-        trade.closed_at = Some(now_ms());
-        let _ = self.save(trade);
-        self.notify("【平仓】止损或止盈已触发", guard::close_lines(trade), format!("close:{}", trade.id));
-    }
-
-    /// Cancels the protective orders and closes whatever position remains.
-    async fn close_locked(&self, core: &mut BinanceusdmCore, trade: &mut Trade, reason: &str) {
-        trade.status = "closing".into();
-        let _ = self.save(trade);
-        cancel_trigger(core, trade, "stop-loss").await;
-        cancel_trigger(core, trade, "take-profit").await;
-        let remaining = match trade_position(core, trade).await {
-            Ok(amount) => amount,
-            Err(error) => {
-                trade.error = Some(format!("平仓前读取持仓失败：{error}"));
-                let _ = self.save(trade);
-                return;
-            }
-        };
-        if remaining.abs() > 0.0 {
-            let (side, amount, params) = closing_order(trade, remaining);
-            match place(core, &trade.unified_symbol, side, amount, params).await {
-                Ok(order) => {
-                    let exit = order_record("exit", side, amount, None, &order, "filled");
-                    trade.exit_price = exit.average;
-                    trade.orders.push(exit);
-                }
-                Err(error) => {
-                    trade.orders.push(failed_order("exit", side, amount, None, &error));
-                    trade.error = Some(format!("平仓失败，请到币安手动处理：{error}"));
-                    let _ = self.save(trade);
-                    let mut lines = guard::trade_lines(trade);
-                    lines.push(format!("错误：{error}"));
-                    self.notify("【平仓失败】请到币安手动处理", lines, format!("close-failed:{}", trade.id));
-                    return;
-                }
-            }
-        }
-        trade.status = "closed".into();
-        trade.exit_reason = Some(reason.into());
-        trade.closed_at = Some(now_ms());
-        let _ = self.save(trade);
-        self.notify("【平仓】", guard::close_lines(trade), format!("close:{}", trade.id));
     }
 
     /// 工作台总览：账户资金、全部持仓（含浮动盈亏）和当前账户的已实现盈亏曲线。
@@ -931,7 +369,7 @@ impl Trader {
             Ok(account) => overview::account_summary(&account, now),
             Err(error) => json!({"error": error}),
         };
-        let active: Vec<Trade> = trades.iter().filter(|trade| matches!(trade.status.as_str(), "opening" | "open" | "closing")).cloned().collect();
+        let active: Vec<Trade> = trades.iter().filter(|trade| trade.is_active()).cloned().collect();
         let positions = match rows {
             Ok(Value::Array(rows)) => json!(overview::positions(&rows, &active)),
             _ => json!([]),
@@ -991,12 +429,15 @@ impl Trader {
         })
     }
 
-    /// 一键全平：先暂停开新仓，再逐笔撤掉保护单、市价平掉当前账户所有策略交易。
-    pub async fn close_all(&self, account_revision: Uuid) -> TradeResult<Value> {
-        let _operation = self.operations.lock().await;
+    /// 一键全平：先暂停开新仓，再逐笔撤掉保护单、限价平掉当前账户所有策略交易。实盘要手输「全平」确认。
+    pub async fn close_all(&self, account_revision: Uuid, confirm: Option<&str>) -> TradeResult<Value> {
+        let _operation = self.begin_operation().await?;
         let account = self.account.read().await;
         if account_revision != account.revision {
             return Err("币安账号设置已更新，请刷新后重试。".into());
+        }
+        if account.settings.mode == Mode::Live && confirm.map(str::trim) != Some(guard::CLOSE_ALL_CONFIRMATION) {
+            return Err(format!("实盘一键全平需要手输「{}」确认。", guard::CLOSE_ALL_CONFIRMATION));
         }
         let pause = Pause { at: now_ms(), reason: "一键全平".into() };
         guard::save_pause(&self.guard_path, Some(&pause)).map_err(|_| "无法保存暂停状态。")?;
@@ -1013,7 +454,7 @@ impl Trader {
                 continue;
             }
             let mut core = exchange.lock().await;
-            self.close_locked(&mut core, &mut trade, "一键全平").await;
+            self.close_locked(&mut core, &mut trade, "一键全平", account.settings.max_slippage_percent).await;
             drop(core);
             if trade.status == "closed" {
                 closed += 1;
@@ -1032,75 +473,43 @@ impl Trader {
 
     /// 解除手动暂停。当天亏损上限和对账问题不受影响。
     pub async fn resume(&self, account_revision: Uuid) -> TradeResult<Value> {
-        let _operation = self.operations.lock().await;
+        let _operation = self.begin_operation().await?;
         let account = self.account.read().await;
         if account_revision != account.revision {
             return Err("币安账号设置已更新，请刷新后重试。".into());
         }
         guard::save_pause(&self.guard_path, None).map_err(|_| "无法保存暂停状态。")?;
         *self.pause.lock().await = None;
+        *self.breaker_since.lock().await = now_ms();
         *self.last_reconcile.lock().await = 0;
         Ok(json!({"paused": false, "blocked": self.entry_block(&account).await}))
     }
 
-    async fn reconcile_if_due(&self) {
-        {
-            let mut last = self.last_reconcile.lock().await;
-            if now_ms() - *last < RECONCILE_INTERVAL_MS {
-                return;
-            }
-            *last = now_ms();
-        }
-        self.reconcile().await;
-    }
-
-    /// 对账：比对本地进行中的交易和币安的持仓、挂单、条件单；新出现的问题发钉钉提醒。
-    async fn reconcile(&self) {
-        let _operation = self.operations.lock().await;
-        let account = self.account.read().await;
-        let Some(exchange) = &account.exchange else {
-            *self.reconciliation.lock().await = Value::Null;
-            return;
-        };
-        let trades: Vec<Trade> = self
-            .store
-            .active_trades()
-            .unwrap_or_default()
-            .into_iter()
+    /// 记下这笔出了异常；同一账户最近连续 [`guard::BREAKER_STREAK`] 笔都异常时，自动暂停开新仓并通知。
+    /// 平仓、对账和止损止盈不受影响。
+    pub(super) async fn note_abnormal(&self, trade: &mut Trade, reason: &str) {
+        trade.abnormal = Some(reason.into());
+        let _ = self.save(trade);
+        let since = *self.breaker_since.lock().await;
+        let trades: Vec<Trade> = self.store.trades_opened_since(since).unwrap_or_default().into_iter()
             .filter_map(|row| serde_json::from_value::<Trade>(row).ok())
-            .filter(|trade| trade.mode == account.settings.mode && account.matches_key(trade.account_fingerprint.as_deref()))
+            .filter(|other| other.mode == trade.mode && other.account_fingerprint == trade.account_fingerprint)
             .collect();
-        let mut core = exchange.lock().await;
-        let all = || [ExchangeValue::from_json(&json!({}))];
-        let fetched = async {
-            let positions = typed(core.fapi_private_v3_get_position_risk(&all())).await?.to_json();
-            let orders = typed(core.fapi_private_get_open_orders(&all())).await?.to_json();
-            let algos = typed(core.fapi_private_get_open_algo_orders(&all())).await?.to_json();
-            Ok::<_, String>((positions, orders, algos))
+        if guard::abnormal_streak(&trades) < guard::BREAKER_STREAK {
+            return;
         }
-        .await;
-        drop(core);
-        let now = now_ms();
-        let (issues, report) = match fetched {
-            Ok((Value::Array(positions), Value::Array(orders), Value::Array(algos))) => {
-                let issues = guard::reconcile(&trades, &positions, &orders, &algos, now);
-                let report = guard::report(now, &issues, None);
-                (issues, report)
-            }
-            Ok(_) => (Vec::new(), guard::report(now, &[], Some("无法解析币安返回的持仓或挂单。"))),
-            Err(error) => (Vec::new(), guard::report(now, &[], Some(&format!("对账失败：{error}")))),
-        };
-        *self.reconciliation.lock().await = report;
-        let mut notified = self.notified.lock().await;
-        let current: HashSet<String> = issues.iter().map(guard::Issue::key).collect();
-        let fresh: Vec<&guard::Issue> = issues.iter().filter(|issue| !notified.contains(&issue.key())).collect();
-        if !fresh.is_empty() {
-            let lines = fresh.iter().map(|issue| issue.message.clone()).collect();
-            let id = format!("reconcile:{}", fresh.iter().map(|issue| issue.key()).collect::<Vec<_>>().join(","));
-            self.notify("【交易保护】对账发现问题", lines, id);
+        let mut pause = self.pause.lock().await;
+        if pause.is_some() {
+            return;
         }
-        // 已解决的问题从记录里去掉，再次出现时会重新提醒。
-        *notified = current;
+        let next = Pause { at: now_ms(), reason: format!("连续 {} 笔交易异常，自动暂停", guard::BREAKER_STREAK) };
+        let _ = guard::save_pause(&self.guard_path, Some(&next));
+        *pause = Some(next);
+        self.notify(
+            "【交易保护】连续异常，已暂停开新仓",
+            vec![format!("最近 {} 笔交易都出了异常（最近一笔：{reason}）。请到币安核对后，在「交易保护」点「恢复开仓」。", guard::BREAKER_STREAK)],
+            format!("breaker:{}", now_ms()),
+        );
     }
 
     fn load(&self, id: &str) -> TradeResult<Trade> {
@@ -1121,58 +530,6 @@ impl Trader {
     async fn invalidate_balance(&self) {
         *self.balance.lock().await = None;
     }
-
-    /// Read-only reconciliation of one incomplete trade per pass. Both the
-    /// mode and account key must match the recorded trade.
-    async fn refresh_executions(&self) {
-        let Ok(_operation) = self.operations.try_lock() else { return; };
-        let account = self.account.read().await;
-        let Some(exchange) = &account.exchange else { return; };
-        let Ok(rows) = self.store.recent_trades(HISTORY_LIMIT) else { return; };
-        let mut attempts = self.execution_attempts.lock().await;
-        let now = now_ms();
-        attempts.retain(|_, time| now - *time < 30 * EXECUTION_RETRY_MS);
-        let Some(mut trade) = rows.into_iter()
-            .filter_map(|row| serde_json::from_value::<Trade>(row).ok())
-            .filter(|trade| trade.mode == account.settings.mode
-                && account.matches_key(trade.account_fingerprint.as_deref())
-                && attempts.get(&trade.id).is_none_or(|last| now - *last >= EXECUTION_RETRY_MS)
-                && trade.orders.iter().any(|order| trade.order_needs_execution(order)))
-            .min_by_key(|trade| attempts.get(&trade.id).copied().unwrap_or_default())
-        else { return; };
-        let Ok(mut core) = exchange.try_lock() else { return; };
-        attempts.insert(trade.id.clone(), now);
-        drop(attempts);
-        let deadline = tokio::time::Instant::now() + CHECK_INTERVAL;
-        let mut changed = false;
-        for index in 0..trade.orders.len() {
-            let order = &trade.orders[index];
-            if !trade.order_needs_execution(order) {
-                continue;
-            }
-            let result = tokio::time::timeout_at(deadline, fetch_execution(&mut core, &trade, order)).await;
-            let Ok(execution) = result else { break; };
-            let Some(execution) = execution else { continue; };
-            let order = &mut trade.orders[index];
-            order.average = Some(execution.average());
-            if order.kind == "entry" {
-                trade.entry_price = order.average;
-            } else if order.kind == "exit" {
-                trade.exit_price = order.average;
-            } else {
-                order.status = "triggered".into();
-                trade.exit_price = order.average;
-                if trade.exit_reason.as_deref().is_some_and(|reason| reason.contains("来源")) {
-                    trade.exit_reason = Some(if order.kind == "stop-loss" { "止损触发" } else { "止盈触发" }.into());
-                }
-            }
-            order.execution = Some(execution);
-            changed = true;
-        }
-        if changed {
-            let _ = self.save(&trade);
-        }
-    }
 }
 
 /// Background loop: checks active trades every few seconds until shutdown.
@@ -1181,304 +538,11 @@ pub async fn supervise(trader: Arc<Trader>, mut stop: watch::Receiver<bool>) {
         trader.check().await;
         trader.refresh_executions().await;
         trader.reconcile_if_due().await;
+        trader.verify_pnl_if_due().await;
         tokio::select! {
             _ = tokio::time::sleep(CHECK_INTERVAL) => {},
             _ = stop.changed() => {},
         }
-    }
-}
-
-fn trading_client(settings: &Settings) -> BinanceusdmCore {
-    let mut config = Config::new()
-        .api_key(&settings.api_key)
-        .secret(&settings.secret)
-        .timeout_ms(10_000)
-        .enable_rate_limit(true)
-        // Futures-only keys: skip the spot wallet currency list (sapi).
-        .option_bool("fetchCurrencies", false);
-    if let Some(proxy) = outbound_proxy() {
-        config = config.set_str("httpsProxy", &proxy);
-    }
-    let mut core = BinanceusdmCore::new(config.into_option());
-    if settings.mode == Mode::Demo {
-        core.parent.enable_demo_trading(ExchangeValue::Bool(true));
-    }
-    core
-}
-
-/// Turns an exchange error into a short message for the page.
-fn readable(error: &ccxt_pro::ExchangeError) -> String {
-    let message = error.message.trim();
-    // Binance errors look like `binanceusdm {"code":-2019,"msg":"Margin is insufficient."}`.
-    if let Some(start) = message.find('{') {
-        if let Ok(body) = serde_json::from_str::<Value>(&message[start..]) {
-            if let Some(text) = body["msg"].as_str() {
-                return match body["code"].as_i64() {
-                    Some(code) => format!("{text}（{code}）"),
-                    None => text.to_owned(),
-                };
-            }
-        }
-    }
-    error.kind.clone()
-}
-
-fn empty() -> ExchangeValue {
-    ExchangeValue::from_json(&json!({}))
-}
-
-async fn typed(future: impl std::future::Future<Output = ExchangeValue>) -> TradeResult<ExchangeValue> {
-    call_typed(future).await.map_err(|error| readable(&error))
-}
-
-async fn place(
-    core: &mut BinanceusdmCore,
-    symbol: &str,
-    side: &str,
-    amount: f64,
-    params: Value,
-) -> TradeResult<Value> {
-    let order = call_typed(core.create_order(
-        ExchangeValue::from(symbol),
-        ExchangeValue::from("market"),
-        ExchangeValue::from(side),
-        ExchangeValue::Float(amount),
-        &[ExchangeValue::Null, ExchangeValue::from_json(&params)],
-    ))
-    .await
-    .map_err(|error| readable(&error))?;
-    Ok(order.to_json())
-}
-
-/// Cancels one protective order. Returns false if it no longer exists (already triggered).
-async fn cancel_trigger(core: &mut BinanceusdmCore, trade: &mut Trade, kind: &str) -> bool {
-    let Some(id) = trade.order_id(kind) else {
-        return true;
-    };
-    let result = call_typed(core.cancel_order(
-        ExchangeValue::from(id.as_str()),
-        &[
-            ExchangeValue::from(trade.unified_symbol.as_str()),
-            ExchangeValue::from_json(&json!({"trigger": true})),
-        ],
-    ))
-    .await;
-    match result {
-        Ok(_) => {
-            trade.mark_order(kind, "canceled");
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-async fn position_rows(core: &mut BinanceusdmCore, symbol: &str) -> TradeResult<Vec<Value>> {
-    let rows = typed(core
-        .fapi_private_v3_get_position_risk(&[ExchangeValue::from_json(&json!({"symbol": symbol}))])).await?
-        .to_json();
-    match rows {
-        Value::Array(rows) => Ok(rows),
-        _ => Err("无法解析持仓数据。".into()),
-    }
-}
-
-fn blocks_entry(trade: &Value, intent: &OrderIntent) -> bool {
-    trade["symbol"] == intent.symbol.as_str()
-        && (trade["hedged"] != true || trade["side"] == json!(intent.side))
-}
-
-fn position_value(rows: &[Value], symbol: &str, side: &str, field: &str) -> f64 {
-    rows
-        .iter()
-        .find(|row| row["symbol"] == symbol && row["positionSide"] == side)
-        .and_then(|row| number(&row[field]))
-        .unwrap_or_default()
-}
-
-async fn trade_position(core: &mut BinanceusdmCore, trade: &Trade) -> TradeResult<f64> {
-    let side = if trade.hedged { trade.side.position_side() } else { "BOTH" };
-    Ok(position_value(&position_rows(core, &trade.symbol).await?, &trade.symbol, side, "positionAmt"))
-}
-
-fn closing_order(trade: &Trade, remaining: f64) -> (&'static str, f64, Value) {
-    if trade.hedged {
-        (trade.side.exit(), remaining.abs().min(trade.amount), json!({"positionSide": trade.side.position_side()}))
-    } else {
-        let order_side = if remaining > 0.0 { "sell" } else { "buy" };
-        (order_side, remaining.abs(), json!({"reduceOnly": true}))
-    }
-}
-
-async fn require_hedge_mode(core: &mut BinanceusdmCore) -> TradeResult<()> {
-    let config = typed(core.fapi_private_get_position_side_dual(&[empty()])).await?.to_json();
-    if config["dualSidePosition"] != true {
-        return Err("请在币安 USDⓈ-M 合约设置中启用双向持仓。".into());
-    }
-    Ok(())
-}
-
-async fn check_open_orders(core: &mut BinanceusdmCore, symbol: &str, side: Side) -> TradeResult<bool> {
-    let query = [ExchangeValue::from_json(&json!({"symbol": symbol}))];
-    let orders = typed(core.fapi_private_get_open_orders(&query)).await?.to_json();
-    let triggers = typed(core.fapi_private_get_open_algo_orders(&query)).await?.to_json();
-    let orders = orders.as_array().ok_or("无法读取未成交订单。")?;
-    let triggers = triggers.as_array().ok_or("无法读取未成交条件单。")?;
-    let pending = orders.iter().chain(triggers);
-    if pending.clone().any(|order| order["positionSide"] == side.position_side()) {
-        return Err(format!("{symbol} 有同方向未成交订单，请核对后再下单。"));
-    }
-    Ok(pending.into_iter().any(|order| order["positionSide"] == side.opposite().position_side()))
-}
-
-/// 把合约切换为逐仓。已经是逐仓时币安返回 -4046，视为成功；有全仓持仓或挂单时无法切换，拒绝开仓。
-async fn set_isolated_margin(core: &mut BinanceusdmCore, symbol: &str) -> TradeResult<()> {
-    let request = [ExchangeValue::from_json(&json!({"symbol": symbol, "marginType": "ISOLATED"}))];
-    match typed(core.fapi_private_post_margin_type(&request)).await {
-        Ok(_) => Ok(()),
-        Err(error) if guard::already_isolated(&error) => Ok(()),
-        Err(error) => Err(format!(
-            "{symbol} 无法切换为逐仓（{error}）。如果这个币已有全仓持仓或挂单，请先处理；也可以设置 PLAYGROUND_MARGIN_MODE=cross 关闭逐仓。"
-        )),
-    }
-}
-
-async fn set_entry_leverage(core: &mut BinanceusdmCore, intent: &OrderIntent, shared: bool) -> TradeResult<()> {
-    if shared {
-        let query = [ExchangeValue::from_json(&json!({"symbol": intent.symbol}))];
-        let config = typed(core.fapi_private_get_symbol_config(&query)).await?.to_json();
-        let leverage = config.as_array()
-            .and_then(|rows| rows.iter().find(|row| row["symbol"] == intent.symbol.as_str()))
-            .and_then(|row| number(&row["leverage"]))
-            .ok_or("无法核对合约当前杠杆。")?;
-        if leverage != f64::from(intent.leverage) {
-            return Err(format!("同一合约的多仓和空仓共用杠杆，请使用当前的 {leverage} 倍杠杆。"));
-        }
-    } else {
-        typed(core.fapi_private_post_leverage(&[ExchangeValue::from_json(&json!({
-            "symbol": intent.symbol, "leverage": intent.leverage
-        }))])).await.map_err(|error| format!("设置杠杆失败：{error}"))?;
-    }
-    Ok(())
-}
-
-async fn mark_price(core: &mut BinanceusdmCore, symbol: &str) -> TradeResult<f64> {
-    let quote = typed(core
-        .fapi_public_get_premium_index(&[ExchangeValue::from_json(&json!({"symbol": symbol}))])).await?
-        .to_json();
-    number(&quote["markPrice"])
-        .filter(|price| *price > 0.0)
-        .ok_or_else(|| "无法读取标记价格。".into())
-}
-
-/// Converts a USDT notional to a contract amount that satisfies the market's
-/// step size, minimum amount and minimum notional.
-fn order_amount(
-    core: &BinanceusdmCore,
-    symbol: &str,
-    market: &Value,
-    notional: f64,
-    price: f64,
-) -> TradeResult<f64> {
-    let raw_amount = notional / price;
-    let precise = ccxt_pro::runtime::catch_typed(|| {
-        ExchangeBase::amount_to_precision(core, ExchangeValue::from(symbol), ExchangeValue::Float(raw_amount))
-    })
-    .map(|value| value.to_json())
-    .ok()
-    .and_then(|value| number(&value))
-    .unwrap_or(0.0);
-    let min_amount = number(&market["limits"]["amount"]["min"]).unwrap_or(0.0);
-    let min_cost = number(&market["limits"]["cost"]["min"]).unwrap_or(0.0);
-    if precise <= 0.0 || precise < min_amount {
-        return Err(format!(
-            "{notional} USDT 换算后的数量低于最小下单数量 {min_amount}，请提高金额。"
-        ));
-    }
-    if precise * price < min_cost {
-        return Err(format!(
-            "按数量精度截断后金额约 {:.2} USDT，低于最小下单金额 {min_cost} USDT，请提高金额。",
-            precise * price
-        ));
-    }
-    Ok(precise)
-}
-
-fn confirmed_execution(filled: &Value, quote: &Value, average: &Value) -> Option<Execution> {
-    let filled = number(filled).filter(|value| *value > 0.0)?;
-    let quote = number(quote).filter(|value| *value > 0.0)
-        .or_else(|| number(average).map(|average| filled * average))
-        .filter(|quote| quote.is_finite() && *quote > 0.0)?;
-    Some(Execution { filled, quote })
-}
-
-fn binance_execution(order: &Value) -> Option<Execution> {
-    if !matches!(order["status"].as_str(), Some("FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH")) {
-        return None;
-    }
-    confirmed_execution(&order["executedQty"], &order["cumQuote"], &order["avgPrice"])
-}
-
-fn order_id(value: &Value) -> Option<String> {
-    let id = value.as_str().map(str::to_owned).or_else(|| value.as_u64().map(|id| id.to_string()))?;
-    (!id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit()) && id.bytes().any(|digit| digit != b'0')).then_some(id)
-}
-
-async fn fetch_execution(core: &mut BinanceusdmCore, trade: &Trade, order: &TradeOrder) -> Option<Execution> {
-    let mut id = order.exchange_id.clone()?;
-    if order.kind == "stop-loss" || order.kind == "take-profit" {
-        let request = [ExchangeValue::from_json(&json!({"algoId": id}))];
-        let trigger = typed(core.fapi_private_get_algo_order(&request)).await.ok()?.to_json();
-        id = order_id(&trigger["actualOrderId"])?;
-    }
-    let request = [ExchangeValue::from_json(&json!({"symbol": trade.symbol, "orderId": id}))];
-    let execution = typed(core.fapi_private_get_order(&request)).await.ok()?.to_json();
-    let position = if trade.hedged { trade.side.position_side() } else { "BOTH" };
-    if execution["symbol"] != trade.symbol.as_str() || execution["positionSide"] != position
-        || !execution["side"].as_str().is_some_and(|side| side.eq_ignore_ascii_case(&order.side))
-    {
-        return None;
-    }
-    binance_execution(&execution)
-}
-
-fn order_record(kind: &str, side: &str, amount: f64, trigger: Option<f64>, order: &Value, status: &str) -> TradeOrder {
-    let execution = if trigger.is_some() {
-        None
-    } else {
-        binance_execution(&order["info"]).or_else(|| {
-            if order["status"] == "closed" {
-                confirmed_execution(&order["filled"], &order["cost"], &order["average"])
-            } else {
-                None
-            }
-        })
-    };
-    TradeOrder {
-        kind: kind.into(),
-        side: side.into(),
-        amount,
-        trigger_price: trigger,
-        exchange_id: order_id(&order["id"]),
-        average: execution.as_ref().map(Execution::average),
-        execution,
-        status: status.into(),
-        error: None,
-        time: now_ms(),
-    }
-}
-
-fn failed_order(kind: &str, side: &str, amount: f64, trigger: Option<f64>, error: &str) -> TradeOrder {
-    TradeOrder {
-        kind: kind.into(),
-        side: side.into(),
-        amount,
-        trigger_price: trigger,
-        exchange_id: None,
-        average: None,
-        execution: None,
-        status: "failed".into(),
-        error: Some(error.into()),
-        time: now_ms(),
     }
 }
 
@@ -1591,8 +655,8 @@ mod tests {
         let store = Arc::new(Store::open(&directory.join("monitor.sqlite")).unwrap());
         let trader = Trader::new(settings(&[]), Arc::clone(&store), Arc::new(Binance::new()), notifier());
         let revision = trader.account.read().await.revision;
-        assert!(trader.close_all(Uuid::new_v4()).await.unwrap_err().contains("账号设置已更新"));
-        let result = trader.close_all(revision).await.unwrap();
+        assert!(trader.close_all(Uuid::new_v4(), None).await.unwrap_err().contains("账号设置已更新"));
+        let result = trader.close_all(revision, None).await.unwrap();
         assert_eq!(result["paused"], true);
         let blocked = trader.entry_block(&*trader.account.read().await).await.unwrap();
         assert!(blocked.contains("一键全平"));
@@ -1606,6 +670,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loosening_protection_needs_confirmation_and_modes_are_kept_apart() {
+        let directory = std::env::temp_dir().join(format!("limits-{}", Uuid::new_v4()));
+        let store = Arc::new(Store::open(&directory.join("monitor.sqlite")).unwrap());
+        let demo = settings(&[("PLAYGROUND_TRADING_MODE", "demo"), ("BINANCE_DEMO_API_KEY", "k"), ("BINANCE_DEMO_API_SECRET", "s")]);
+        let trader = Trader::new(demo, Arc::clone(&store), Arc::new(Binance::new()), notifier());
+        let current = trader.account.read().await.settings.limits();
+        // 收紧：直接保存。
+        let tighter = Limits { max_notional: 50.0, ..current };
+        assert_eq!(trader.update_limits(tighter, false).await.unwrap()["saved"], true);
+        assert_eq!(trader.account.read().await.settings.max_notional, 50.0);
+        // 放宽：没确认就不保存，并列出放宽了什么。
+        let looser = Limits { max_notional: 150.0, symbol_cooldown_minutes: 5.0, ..tighter };
+        let refused = trader.update_limits(looser, false).await.unwrap();
+        assert_eq!(refused["saved"], false);
+        assert_eq!(refused["loosened"].as_array().unwrap().len(), 2);
+        assert_eq!(trader.account.read().await.settings.max_notional, 50.0);
+        assert_eq!(trader.update_limits(looser, true).await.unwrap()["saved"], true);
+        // 不合法的值直接拒绝。
+        assert!(trader.update_limits(Limits { max_slippage_percent: 9.0, ..looser }, true).await.unwrap_err().contains("滑点"));
+        // 重启后照样生效；实盘不受模拟盘设置影响。
+        let restarted = Trader::new(
+            settings(&[("PLAYGROUND_TRADING_MODE", "demo"), ("BINANCE_DEMO_API_KEY", "k"), ("BINANCE_DEMO_API_SECRET", "s")]),
+            Arc::clone(&store), Arc::new(Binance::new()), notifier(),
+        );
+        assert_eq!(restarted.account.read().await.settings.max_notional, 150.0);
+        let live = settings(&[("PLAYGROUND_TRADING_MODE", "live"), ("BINANCE_API_KEY", "k"), ("BINANCE_API_SECRET", "s"),
+            ("PLAYGROUND_LIVE_TRADING_CONFIRM", LIVE_CONFIRMATION)]);
+        let live = Trader::new(live, Arc::clone(&store), Arc::new(Binance::new()), notifier());
+        assert_eq!(live.account.read().await.settings.max_notional, 20.0);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn after_shutdown_starts_no_new_operation_is_accepted() {
+        let trader = Trader::new(settings(&[]), Arc::new(Store::open_memory().unwrap()), Arc::new(Binance::new()), notifier());
+        assert!(trader.begin_operation().await.is_ok());
+        assert!(trader.drain(Duration::from_secs(1)).await);
+        assert_eq!(trader.begin_operation().await.unwrap_err(), SHUTTING_DOWN);
+        let revision = trader.account.read().await.revision;
+        assert_eq!(trader.close_all(revision, None).await.unwrap_err(), SHUTTING_DOWN);
+    }
+
+    #[tokio::test]
     async fn a_changed_account_rejects_an_order_before_contacting_binance() {
         let trader = Trader::new(settings(&[]), Arc::new(Store::open_memory().unwrap()), Arc::new(Binance::new()), notifier());
         let intent = OrderIntent {
@@ -1616,7 +723,7 @@ mod tests {
         assert!(!blocks_entry(&json!({"symbol":"BTCUSDT","hedged":true,"side":"short"}), &intent));
         assert!(blocks_entry(&json!({"symbol":"BTCUSDT","hedged":true,"side":"long"}), &intent));
         assert!(blocks_entry(&json!({"symbol":"BTCUSDT","side":"short"}), &intent));
-        let error = trader.submit(intent, Uuid::new_v4()).await.unwrap_err();
+        let error = trader.submit(intent, Uuid::new_v4(), None).await.unwrap_err();
         assert!(error.contains("账号设置已更新"));
         let status = trader.status().await;
         assert!(!status.to_string().contains("apiKey"));
@@ -1652,6 +759,12 @@ mod tests {
             error: None,
             note: String::new(),
             orders: vec![],
+            hidden: false,
+            abnormal: None,
+            report: None,
+            excluded: false,
+            verification: None,
+            exit_seen_at: None,
         };
         store.save_trade(&trade.to_value()).unwrap();
         let active = store.active_trades().unwrap();
@@ -1733,6 +846,71 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(database).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn only_explicit_exchange_rejections_count_as_rejected() {
+        use ccxt_pro::ExchangeError;
+        let unknown = |kind: &str, message: &str| classify(&ExchangeError::new(kind, message)).unknown;
+        assert!(unknown("RequestTimeout", "binanceusdm timed out"));
+        assert!(unknown("ExchangeNotAvailable", "503"));
+        assert!(unknown("ExchangeError", r#"binanceusdm {"code":-1007,"msg":"Timeout waiting for response from backend server. Send status unknown; execution status unknown."}"#));
+        assert!(!unknown("InsufficientFunds", r#"binanceusdm {"code":-2019,"msg":"Margin is insufficient."}"#));
+        assert!(!unknown("InvalidOrder", "bad price"));
+        // 限频表示请求没被处理。
+        assert!(!unknown("RateLimitExceeded", "429"));
+        assert!(!unknown("DDoSProtection", "418"));
+    }
+
+    #[test]
+    fn limit_prices_stay_within_the_slippage_cap_and_on_the_tick() {
+        let quote = Quote { bid: 99.9, ask: 100.0 };
+        assert_eq!(protected_price(true, quote, 1.0, 0.1), 101.0);
+        assert_eq!(protected_price(false, quote, 1.0, 0.1), 99.0);
+        // 向保守方向取整：101.05 → 101.0，98.85 → 98.9。
+        assert_eq!(protected_price(true, Quote { bid: 100.0, ask: 100.05 }, 1.0, 0.1), 101.0);
+        assert_eq!(protected_price(false, Quote { bid: 99.85, ask: 99.9 }, 1.0, 0.1), 98.9);
+        // 滑点上限不到一个价格单位时，就按卖一 / 买一下。
+        assert_eq!(protected_price(true, Quote { bid: 0.0011, ask: 0.0012 }, 0.05, 0.0001), 0.0012);
+        assert_eq!(protected_price(false, Quote { bid: 0.0011, ask: 0.0012 }, 0.05, 0.0001), 0.0011);
+        assert!(parse_quote(&json!({"bidPrice": "1", "askPrice": "1.1", "time": 1_000}), 3_000).is_ok());
+        assert!(parse_quote(&json!({"bidPrice": "1", "askPrice": "1.1", "time": 1_000}), 9_000).unwrap_err().contains("没更新"));
+        assert!(parse_quote(&json!({"bidPrice": "0", "askPrice": "1.1"}), 0).is_err());
+    }
+
+    #[test]
+    fn the_book_must_fill_the_whole_amount_within_the_limit() {
+        let asks = [(100.0, 1.0), (100.5, 1.0), (102.0, 5.0)];
+        // 吃满 1.5：1 @ 100 + 0.5 @ 100.5。
+        assert!((fill_estimate(&asks, 1.5, 101.0, true).unwrap() - (100.0 + 50.25) / 1.5).abs() < 1e-9);
+        // 限价 101 以内只有 2 个，要 3 个就吃不满。
+        assert_eq!(fill_estimate(&asks, 3.0, 101.0, true), Err(2.0));
+        let bids = [(99.0, 2.0), (98.0, 2.0)];
+        assert!((fill_estimate(&bids, 3.0, 98.0, false).unwrap() - (198.0 + 98.0) / 3.0).abs() < 1e-9);
+        assert_eq!(fill_estimate(&bids, 3.0, 98.5, false), Err(2.0));
+    }
+
+    #[test]
+    fn ioc_results_and_read_back_checks() {
+        let filled = json!({"status": "EXPIRED", "executedQty": "0.5", "cumQuote": "50.2", "avgPrice": "100.4"});
+        // 下单回应只有成交数量、没有成交额和均价（模拟盘实测）：看不出来，要去查订单，绝不能当成没成交。
+        assert!(final_execution(&json!({"status": "FILLED", "executedQty": "337", "cumQty": "337"})).is_none());
+        assert!(final_execution(&json!({"status": "FILLED"})).is_none());
+        assert_eq!(final_execution(&filled).unwrap().unwrap().filled, 0.5);
+        assert!(final_execution(&json!({"status": "EXPIRED", "executedQty": "0"})).unwrap().is_none());
+        assert!(final_execution(&json!({"status": "NEW", "executedQty": "0"})).is_none());
+        let order = json!({"type": "LIMIT", "timeInForce": "IOC", "side": "BUY", "positionSide": "LONG", "price": "101.0"});
+        assert_eq!(limit_order_mismatch(&order, "buy", Some("LONG"), 101.0, 0.1), None);
+        let wrong = json!({"type": "LIMIT", "timeInForce": "GTC", "side": "BUY", "positionSide": "LONG", "price": "101.5"});
+        let problem = limit_order_mismatch(&wrong, "buy", Some("LONG"), 101.0, 0.1).unwrap();
+        assert!(problem.contains("GTC") && problem.contains("101.5"));
+        // 交易所没返回的字段不算不符。
+        assert_eq!(limit_order_mismatch(&json!({}), "sell", None, 1.0, 0.1), None);
+        let stop = json!({"orderType": "STOP_MARKET", "side": "SELL", "positionSide": "LONG", "triggerPrice": "98.0", "algoStatus": "NEW"});
+        assert_eq!(trigger_order_mismatch(&stop, "stop-loss", "sell", "LONG", 98.0), None);
+        assert!(trigger_order_mismatch(&stop, "take-profit", "sell", "LONG", 98.0).unwrap().contains("STOP_MARKET"));
+        assert!(trigger_order_mismatch(&stop, "stop-loss", "sell", "SHORT", 98.0).unwrap().contains("持仓方向"));
+        assert!(trigger_order_mismatch(&stop, "stop-loss", "sell", "LONG", 90.0).unwrap().contains("触发价"));
     }
 
     #[test]
