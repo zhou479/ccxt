@@ -4,12 +4,13 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
-use crate::strategy::{Rule, MARKET_SPIKE_NAME};
+use crate::strategy::Rule;
 
 /// 告警确认后，钉钉推送最多等这么久，让体检结果一起发出；体检先完成就马上发。
 const CHECKUP_WAIT_MS: i64 = 20_000;
-const ACTIVE: &str = "json_extract(watch, '$.status') IN ('starting', 'watching')";
-const VISIBLE: &str = "json_extract(watch, '$.deleted') IS NULL";
+/// 钉钉冷却：同一个币这么久之内已经推过一条同级或更高级的告警，新告警只记在页面上、不再推送。
+/// 和页面上「连续告警合成一行」用同一个时长（spikes.js 的 MERGE_GAP）。
+const NOTIFY_COOLDOWN_MS: i64 = 15 * 60_000;
 const STRATEGY: &str = "market-spike";
 const LEASE_MS: i64 = 15_000;
 const RETENTION_MS: i64 = 30 * 86_400_000;
@@ -70,37 +71,13 @@ impl Store {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut db = Connection::open(path)?;
+        let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.execute_batch(include_str!("store.sql"))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let has_table = |table| {
-            tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?)",
-                [table],
-                |row| row.get::<_, bool>(0),
-            )
-        };
-        if !has_table("auto_order_strategy_watch")? {
-            tx.execute_batch("CREATE TABLE auto_order_strategy_watch (
-                symbol TEXT NOT NULL, strategyId TEXT NOT NULL, watch TEXT NOT NULL, time INTEGER NOT NULL,
-                PRIMARY KEY (symbol, strategyId)
-            );")?;
-            if has_table("auto_order_watch")? {
-                tx.execute_batch("INSERT INTO auto_order_strategy_watch
-                    SELECT old.symbol, json_extract(source.value, '$.id'),
-                        json_object('symbol', old.symbol,
-                            'strategy', json_object('id', json_extract(source.value, '$.id'), 'name', json_extract(source.value, '$.name')),
-                            'time', json_extract(source.value, '$.time'),
-                            'status', CASE WHEN json_extract(old.watch, '$.status') IN ('queued', 'starting', 'watching')
-                                THEN 'stopped' ELSE json_extract(old.watch, '$.status') END,
-                            'quote', json_extract(old.watch, '$.quote')),
-                        json_extract(source.value, '$.time')
-                    FROM auto_order_watch AS old, json_each(old.watch, '$.sources') AS source;")?;
-            }
-        }
-        tx.commit()?;
+        // 旧的「自动下单观察」（异动后盯 1 小时行情）已经删掉，页面也不用了；留下的表直接删掉。
+        db.execute_batch("DROP TABLE IF EXISTS auto_order_strategy_watch; DROP TABLE IF EXISTS auto_order_watch;
+            DROP TABLE IF EXISTS auto_order_signal; DROP TABLE IF EXISTS auto_order_request;")?;
         Ok(Self(Mutex::new(db), path.to_owned()))
     }
 
@@ -125,6 +102,11 @@ impl Store {
     /// 页面上改过的交易保护规则（按模式分开）。
     pub fn trading_limits_path(&self) -> PathBuf {
         self.1.with_extension("trading-limits.json")
+    }
+
+    /// 「策略」页签的候选条件和下单参数。
+    pub fn strategy_desk_path(&self) -> PathBuf {
+        self.1.with_extension("strategy-desk.json")
     }
 
     /// 一键全平后的「暂停开仓」状态。
@@ -152,12 +134,8 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO monitor_rule VALUES (1, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [serde_json::to_string(&rule)?])?;
         if !rule.enabled {
+            // 停止版本号 +1：停用之前还在核验的告警，旧的监控进程再写不进来。
             tx.execute("INSERT INTO auto_order_strategy_stop VALUES (?, 1) ON CONFLICT(strategyId) DO UPDATE SET version = version + 1", [STRATEGY])?;
-            tx.execute(&format!("UPDATE auto_order_strategy_watch SET watch = json_set(watch, '$.status', 'stopped') WHERE strategyId = ? AND {ACTIVE}"), [STRATEGY])?;
-            tx.execute(
-                "DELETE FROM auto_order_signal WHERE json_extract(signal, '$.strategy.id') = ?",
-                [STRATEGY],
-            )?;
         }
         tx.commit()?;
         Ok(())
@@ -191,12 +169,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn reset_watches(&self, owner: &str) -> Result<()> {
-        self.db()?.execute(&format!("UPDATE auto_order_strategy_watch SET watch = json_set(watch, '$.status', 'stopped')
-            WHERE {ACTIVE} AND EXISTS (SELECT 1 FROM monitor_worker WHERE key = 1 AND owner = ?)"), [owner])?;
-        Ok(())
-    }
-
     pub fn interrupt_spikes(&self, owner: &str) -> Result<()> {
         self.db()?.execute(
             "UPDATE monitor_spike SET status = 'interrupted' WHERE status = 'pending'
@@ -209,26 +181,6 @@ impl Store {
     /// `since` 之后记下的异动（按现在的规则发现的，含成交额没达标的），规则预估用。
     pub fn spikes_since(&self, since: i64) -> Result<Vec<Value>> {
         query_json(&*self.db()?, "SELECT event FROM monitor_spike WHERE time >= ? ORDER BY time", [since])
-    }
-
-    /// 复盘用：还在库里的告警的体检结果，按（交易对, 告警时间）对应。早于影子记录功能补算的实时样本靠它补上体检。
-    pub fn alert_checkups(&self) -> Result<Vec<(String, i64, Value)>> {
-        let db = self.db()?;
-        let mut query = db.prepare_cached(
-            "SELECT json_extract(event, '$.symbol'), json_extract(event, '$.time'), json_extract(event, '$.context.checkup')
-                FROM monitor_alert WHERE json_extract(event, '$.context.checkup') IS NOT NULL",
-        )?;
-        let rows = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))?;
-        rows.map(|row| {
-            let (symbol, time, checkup) = row?;
-            Ok((symbol, time, serde_json::from_str(&checkup)?))
-        })
-        .collect()
-    }
-
-    /// 复盘用：有执行报告（真的成交过）的交易，最近的在前，最多 1000 笔。
-    pub fn executed_trades(&self) -> Result<Vec<Value>> {
-        query_json(&*self.db()?, "SELECT data FROM trade WHERE json_extract(data, '$.report') IS NOT NULL ORDER BY openedAt DESC LIMIT 1000", [])
     }
 
     /// 健康检查用：异动监控是否启用，监控进程的状态（offline 表示心跳超时）。
@@ -263,15 +215,9 @@ impl Store {
         let spikes = query_json(&db, "SELECT json_set(event, '$.status', CASE WHEN ? AND status = 'pending' THEN 'interrupted' ELSE status END)
             FROM monitor_spike AS spike WHERE NOT EXISTS (SELECT 1 FROM monitor_deleted_spike WHERE id = spike.id)
             ORDER BY time DESC, id DESC LIMIT 100", [offline])?;
-        let watches = query_json(&db, &format!("SELECT CASE WHEN ? AND {ACTIVE} THEN json_set(watch,'$.status','stopped') ELSE watch END
-            FROM auto_order_strategy_watch WHERE {VISIBLE} ORDER BY CASE WHEN {ACTIVE} THEN 0 ELSE 1 END, time DESC
-            LIMIT max(100, (SELECT COUNT(*) FROM auto_order_strategy_watch WHERE {VISIBLE} AND {ACTIVE}))"), [offline])?;
-        let requests = query_json(&db, "SELECT json_object('id',id,'strategyId',strategyId,'symbol',symbol,'side',side,'amount',amount,'time',time)
-            FROM (SELECT *,row_number() OVER (PARTITION BY strategyId ORDER BY time DESC,id DESC) AS rank FROM auto_order_request)
-            WHERE rank <= 100 ORDER BY time DESC, id DESC", [])?;
         Ok(
             json!({"configured": rule.is_some(), "rule": rule.unwrap_or_default(), "worker": worker,
-            "records": records, "spikes": spikes, "autoOrders": watches, "autoOrderRequests": requests}),
+            "records": records, "spikes": spikes}),
         )
     }
 
@@ -299,13 +245,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_watches(&self, watches: &[Value]) -> Result<()> {
-        self.db()?.execute("UPDATE auto_order_strategy_watch SET watch = json_set(watch, '$.deleted', 1)
-            WHERE (symbol,strategyId,time) IN (SELECT json_extract(value,'$.symbol'),json_extract(value,'$.strategy.id'),
-                json_extract(value,'$.time') FROM json_each(?))", [serde_json::to_string(watches)?])?;
-        Ok(())
-    }
-
     pub fn confirm(
         &self,
         id: &str,
@@ -320,7 +259,18 @@ impl Store {
         if read_rule(&tx)? != Some(rule) {
             return Ok(false);
         }
-        let signal = json!({"strategy": {"id": STRATEGY, "name": MARKET_SPIKE_NAME}, "symbol": event["symbol"], "time": event["time"]});
+        let delivery = if !rule.notify {
+            "disabled"
+        } else if tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM monitor_alert WHERE json_extract(event,'$.symbol')=? AND confirmedAt>?
+                AND delivery NOT IN ('disabled','cooldown') AND COALESCE(json_extract(event,'$.level'),1)>=?)",
+            params![event["symbol"].as_str(), now - NOTIFY_COOLDOWN_MS, event["level"].as_i64().unwrap_or(1)],
+            |row| row.get::<_, bool>(0),
+        )? {
+            "cooldown"
+        } else {
+            "queued"
+        };
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO monitor_alert (id,event,confirmedAt,delivery,nextAttempt)
             SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM monitor_worker WHERE key=1 AND owner=?)
@@ -329,44 +279,27 @@ impl Store {
                 id,
                 event.to_string(),
                 now,
-                if rule.notify { "queued" } else { "disabled" },
+                delivery,
                 now + CHECKUP_WAIT_MS,
                 owner,
                 STRATEGY,
                 version
             ],
         )? == 1;
-        if inserted {
-            tx.execute(
-                "INSERT INTO auto_order_signal VALUES (?,?)",
-                params![id, signal.to_string()],
-            )?;
-        }
         tx.commit()?;
         Ok(inserted)
     }
 
-    pub fn signals(&self) -> Result<Vec<Value>> {
-        query_json(&*self.db()?, "SELECT json_object('id',id,'signal',json(signal)) FROM auto_order_signal ORDER BY rowid LIMIT 100", [])
-    }
-
-    pub fn finish_signal(&self, id: &str, owner: &str) -> Result<()> {
-        self.db()?.execute("DELETE FROM auto_order_signal WHERE id=? AND EXISTS (SELECT 1 FROM monitor_worker WHERE key=1 AND owner=?)", [id,owner])?;
-        Ok(())
-    }
-
-    pub fn save_watch(&self, watch: &Value, owner: &str, version: i64) -> Result<()> {
-        self.db()?.execute("INSERT INTO auto_order_strategy_watch (symbol,strategyId,watch,time)
-            SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM monitor_worker WHERE key=1 AND owner=?)
-            AND COALESCE((SELECT version FROM auto_order_strategy_stop WHERE strategyId=?),0)=?
-            ON CONFLICT(symbol,strategyId) DO UPDATE SET watch = CASE
-              WHEN auto_order_strategy_watch.time=excluded.time AND json_extract(auto_order_strategy_watch.watch,'$.deleted')=1
-              THEN json_set(excluded.watch,'$.deleted',1) ELSE excluded.watch END,time=excluded.time
-            WHERE auto_order_strategy_watch.time <= excluded.time", params![watch["symbol"].as_str(), STRATEGY, watch.to_string(), watch["time"].as_i64(), owner, STRATEGY, version])?;
-        Ok(())
-    }
-
     /// 保存告警的体检结果。还在等体检的钉钉推送马上可以发出。
+    /// 告警时间不早于 `since` 的告警（含体检），从新到旧；页面上隐藏了的不算。给「策略」页签挑候选用。
+    pub fn recent_alerts(&self, since: i64) -> Result<Vec<Value>> {
+        query_json(&*self.db()?, "SELECT json_object('id',id,'event',json(event)) FROM monitor_alert AS alert
+            WHERE json_extract(event,'$.time')>=? AND NOT EXISTS (SELECT 1 FROM monitor_deleted_spike
+                WHERE symbol = json_extract(alert.event, '$.symbol') AND time = json_extract(alert.event, '$.time')
+                AND threshold = json_extract(alert.event, '$.threshold'))
+            ORDER BY json_extract(event,'$.time') DESC, id DESC LIMIT 200", [since])
+    }
+
     pub fn save_context(&self, id: &str, context: &Value, now: i64) -> Result<()> {
         self.db()?.execute(
             "UPDATE monitor_alert SET event=json_set(event,'$.context',json(?)),
@@ -546,12 +479,6 @@ impl Store {
         db.execute("DELETE FROM monitor_deleted_spike AS deleted WHERE time < ? AND NOT EXISTS (SELECT 1 FROM monitor_alert
             WHERE json_extract(event,'$.symbol')=deleted.symbol AND json_extract(event,'$.time')=deleted.time
             AND json_extract(event,'$.threshold')=deleted.threshold)", [cutoff])?;
-        db.execute(
-            &format!("DELETE FROM auto_order_strategy_watch WHERE time < ? AND NOT ({ACTIVE})"),
-            [cutoff],
-        )?;
-        db.execute("DELETE FROM auto_order_request WHERE time < ?", [cutoff])?;
-        db.execute("DELETE FROM auto_order_signal WHERE NOT EXISTS (SELECT 1 FROM monitor_alert WHERE id=auto_order_signal.id)", [])?;
         Ok(())
     }
 }
@@ -664,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn disable_discards_signals_and_prevents_a_stale_worker_from_reopening_a_watch() {
+    fn disabling_bumps_the_stop_version_so_a_stale_worker_cannot_write_alerts() {
         let store = Store::open(Path::new(":memory:")).unwrap();
         let mut rule = Rule {
             enabled: true,
@@ -677,14 +604,12 @@ mod tests {
         assert!(store
             .confirm("confirmed", &event, rule, "owner", 0, 5_000)
             .unwrap());
-        assert_eq!(store.signals().unwrap().len(), 1);
         rule.enabled = false;
         store.save_rule(rule).unwrap();
         assert_eq!(store.stop_version().unwrap(), 1);
-        assert!(store.signals().unwrap().is_empty());
-        let watch = json!({"symbol":"BTCUSDT","time":5000,"status":"starting"});
-        store.save_watch(&watch, "owner", 0).unwrap();
-        assert_eq!(store.status(5_000).unwrap()["autoOrders"], json!([]));
+        // 停用前的进程（版本 0）再写不进告警。
+        let late = json!({"symbol":"ETHUSDT","time":6000,"threshold":-5,"change":-5});
+        assert!(!store.confirm("late", &late, rule, "owner", 0, 6_000).unwrap());
         store.delete_spikes(&[event]).unwrap();
         assert_eq!(store.status(5_000).unwrap()["records"], json!([]));
     }
@@ -695,9 +620,9 @@ mod tests {
         let rule = Rule { enabled: true, notify: true, ..Rule::default() };
         store.save_rule(rule).unwrap();
         assert!(store.heartbeat("owner", "connected", 5_000).unwrap());
-        let event = |time: i64| json!({"symbol":"BTCUSDT","time":time,"threshold":-5,"change":-5});
-        assert!(store.confirm("first", &event(5_000), rule, "owner", 0, 5_000).unwrap());
-        assert!(store.confirm("second", &event(6_000), rule, "owner", 0, 6_000).unwrap());
+        let event = |symbol: &str, time: i64| json!({"symbol":symbol,"time":time,"threshold":-5,"change":-5});
+        assert!(store.confirm("first", &event("BTCUSDT", 5_000), rule, "owner", 0, 5_000).unwrap());
+        assert!(store.confirm("second", &event("ETHUSDT", 6_000), rule, "owner", 0, 6_000).unwrap());
         // 体检还没好：先不发。
         assert!(store.claim_delivery(6_000).unwrap().is_none());
         // 第二条的体检先完成，它马上可以发，并且带上体检结果。
@@ -707,5 +632,38 @@ mod tests {
         // 第一条一直没有体检结果，等满 20 秒也照常发出。
         assert!(store.claim_delivery(24_999).unwrap().is_none());
         assert_eq!(store.claim_delivery(25_000).unwrap().unwrap().id, "first");
+    }
+
+    #[test]
+    fn the_same_coin_is_pushed_to_dingtalk_once_per_cooldown_unless_it_gets_stronger() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let rule = Rule { enabled: true, notify: true, ..Rule::default() };
+        store.save_rule(rule).unwrap();
+        assert!(store.heartbeat("owner", "connected", 0).unwrap());
+        let minute = 60_000;
+        let event = |symbol: &str, level: i64, time: i64| json!({"symbol":symbol,"time":time,"level":level,"threshold":5,"change":5});
+        let confirm = |id: &str, symbol: &str, level: i64, time: i64| {
+            assert!(store.confirm(id, &event(symbol, level, time), rule, "owner", 0, time).unwrap());
+        };
+        confirm("a1", "AINUSDT", 1, 0);
+        confirm("a2", "AINUSDT", 1, 5 * minute); // 冷却中：不推
+        confirm("b1", "ARIAUSDT", 1, 6 * minute); // 别的币不受影响
+        confirm("a3", "AINUSDT", 2, 7 * minute); // 更强：照推
+        confirm("a4", "AINUSDT", 2, 10 * minute); // 和刚推的同级：不推
+        confirm("a5", "AINUSDT", 1, 23 * minute); // 离上次推送（a3）超过 15 分钟：推
+        let records = store.status(23 * minute).unwrap()["records"].as_array().unwrap().clone();
+        let delivery = |id: &str| records.iter().find(|record| record["id"] == id).unwrap()["delivery"].clone();
+        assert_eq!(
+            ["a1", "a2", "b1", "a3", "a4", "a5"].map(delivery),
+            ["queued", "cooldown", "queued", "queued", "cooldown", "queued"].map(|status| json!(status)),
+        );
+        // 冷却的告警不会被领去推送。
+        let mut claimed = Vec::new();
+        while let Some(job) = store.claim_delivery(60 * minute).unwrap() {
+            claimed.push(job.id.clone());
+            store.finish_delivery(&job, "sent", 60 * minute).unwrap();
+        }
+        claimed.sort();
+        assert_eq!(claimed, ["a1", "a3", "a5", "b1"]);
     }
 }

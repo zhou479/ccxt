@@ -42,7 +42,7 @@ impl Trader {
         if settings.mode == Mode::Live && confirm.map(str::trim) != Some(intent.symbol.as_str()) {
             return Err(format!("实盘下单需要手输币种名 {} 确认。", intent.symbol));
         }
-        let plan = self.prepare(&account, &intent).await?;
+        let plan = self.prepare(&account, &intent, true).await?;
         let Some(exchange) = &account.exchange else {
             return Err("交易未开启。".into());
         };
@@ -163,12 +163,24 @@ impl Trader {
         if account_revision != account.revision {
             return Err("币安账号设置已更新，请刷新后重试。".into());
         }
-        let plan = self.prepare(&account, &intent).await?;
+        let plan = self.prepare(&account, &intent, true).await?;
+        Ok(plan.to_value(&intent, &account.settings))
+    }
+
+    /// 后台预检（「策略」页签的候选列表用）：和下单前同样的检查、同样给出计划，只读。
+    /// 不占交易台的锁、不触发对账，所以用户的下单、平仓不会因为它返回「正忙」；
+    /// 结果只作参考，真正下单时会在锁里重新检查一遍。
+    pub async fn precheck(&self, intent: OrderIntent) -> TradeResult<Value> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(SHUTTING_DOWN.into());
+        }
+        let account = self.account.read().await;
+        let plan = self.prepare(&account, &intent, false).await?;
         Ok(plan.to_value(&intent, &account.settings))
     }
 
     /// 下单前的全部检查（每一条拒绝都写明是哪条规则拦的），通过后给出计划。只读，不改交易所设置。
-    pub(super) async fn prepare(&self, account: &Account, intent: &OrderIntent) -> TradeResult<Plan> {
+    pub(super) async fn prepare(&self, account: &Account, intent: &OrderIntent, reconcile: bool) -> TradeResult<Plan> {
         let settings = &account.settings;
         let Some(exchange) = &account.exchange else {
             return Err(settings
@@ -177,7 +189,9 @@ impl Trader {
                 .unwrap_or_else(|| "交易未开启，请在「账号设置」中连接币安。".into()));
         };
         Self::check_intent(settings, intent)?;
-        self.ensure_fresh_reconciliation(account).await;
+        if reconcile {
+            self.ensure_fresh_reconciliation(account).await;
+        }
         if let Some(reason) = self.entry_block(account).await {
             return Err(reason);
         }
@@ -186,7 +200,7 @@ impl Trader {
             let recent = self.account_trades_since(account, now_ms() - cooldown);
             if let Some(rest) = guard::cooldown_remaining(&recent, &intent.symbol, now_ms(), cooldown) {
                 return Err(format!(
-                    "{} 上一笔交易刚平仓，冷却中，还要等约 {} 分钟（PLAYGROUND_SYMBOL_COOLDOWN_MINUTES）。",
+                    "{} 上一笔交易刚平仓，冷却中，还要等约 {} 分钟（单币冷却在「设置」页的交易保护规则里改）。",
                     intent.symbol,
                     (rest + 59_999) / 60_000
                 ));
@@ -197,7 +211,7 @@ impl Trader {
             && account.matches_key(trade["accountFingerprint"].as_str())).collect();
         if account_trades.len() >= settings.max_open_trades {
             return Err(format!(
-                "进行中的交易已达上限 {} 笔（PLAYGROUND_MAX_OPEN_TRADES）。",
+                "进行中的交易已达上限 {} 笔（在「设置」页的交易保护规则里改）。",
                 settings.max_open_trades
             ));
         }
@@ -215,7 +229,13 @@ impl Trader {
         let mut core = exchange.lock().await;
         let market = ensure_market(&mut core, &unified).await?;
         let tick = price_tick(&market).ok_or_else(|| format!("无法读取 {unified} 的价格精度。"))?;
-        require_hedge_mode(&mut core).await?;
+        // 用户发起的（reconcile = true）每次都确认双向持仓；后台预检 5 分钟内确认过就不再查。
+        let hedge_fresh = !reconcile && self.hedge_checked.lock().await
+            .is_some_and(|(revision, at)| revision == account.revision && now_ms() - at < HEDGE_CHECK_MS);
+        if !hedge_fresh {
+            require_hedge_mode(&mut core).await?;
+            *self.hedge_checked.lock().await = Some((account.revision, now_ms()));
+        }
         let positions = position_rows(&mut core, &intent.symbol).await?;
         if position_value(&positions, &intent.symbol, intent.side.position_side(), "positionAmt").abs() > 0.0 {
             return Err(format!("{} 在交易所已有同方向持仓，本次不下单。", intent.symbol));
@@ -237,7 +257,7 @@ impl Trader {
             Ok(price) => price,
             Err(available) => {
                 return Err(format!(
-                    "盘口太薄：价格保护 {}% 以内只能成交 {}，这笔需要 {}。请减小金额或调大滑点上限（PLAYGROUND_MAX_SLIPPAGE_PERCENT）。",
+                    "盘口太薄：价格保护 {}% 以内只能成交 {}，这笔需要 {}。请减小金额或调大「设置」页的滑点上限。",
                     guard::trim_number(settings.max_slippage_percent),
                     guard::trim_number(available),
                     guard::trim_number(amount)
@@ -473,7 +493,7 @@ impl Trader {
         }
         if intent.notional > settings.max_notional {
             return Err(format!(
-                "下单金额 {} USDT 超过单笔上限 {} USDT（PLAYGROUND_MAX_ORDER_NOTIONAL）。",
+                "下单金额 {} USDT 超过单笔上限 {} USDT（在「设置」页的交易保护规则里改）。",
                 intent.notional, settings.max_notional
             ));
         }

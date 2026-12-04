@@ -219,7 +219,7 @@ pub(super) async fn position_execution(core: &mut BinanceusdmCore, trade: &Trade
     let rows = position_rows(core, &trade.symbol).await.ok()?;
     let amount = position_value(&rows, &trade.symbol, side, "positionAmt").abs();
     let entry = position_value(&rows, &trade.symbol, side, "entryPrice");
-    (amount > 0.0 && entry > 0.0).then(|| Execution { filled: amount, quote: amount * entry })
+    (amount > 0.0 && entry > 0.0).then_some(Execution { filled: amount, quote: amount * entry })
 }
 
 /// 回读核对开仓 / 平仓单：类型、有效方式、方向、持仓方向和限价都要是自己下的那样。

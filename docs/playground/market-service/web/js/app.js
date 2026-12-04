@@ -4,11 +4,11 @@
 import { $, api, getJson, setHtmlIfChanged, setToken, store, token } from "./core.js";
 import { ago, html } from "./util.js";
 import spikes from "./pages/spikes.js";
+import strategy from "./pages/strategy.js";
 import positions from "./pages/positions.js";
-import review from "./pages/review.js";
 import settings from "./pages/settings.js";
 
-const PAGES = [spikes, positions, review, settings];
+const PAGES = [spikes, strategy, positions, settings];
 /** 全局刷新间隔：只刷新当前页签；页面在后台标签页时不发请求。 */
 const REFRESH_MS = 30_000;
 const HEALTH_MS = 10_000;

@@ -9,8 +9,9 @@
 //! - 之后 60 分钟的走势：各时间点的顺势收益、最大浮盈 / 浮亏，以及多组止损止盈的模拟结果
 //!   （顺势追进去和反向操作各算一份）。
 //!
-//! 这里只记录毛收益，手续费和滑点由 `crate::review` 按选择的成本统一扣除。
-//! 实时样本还带着告警时的体检结果（`checkup`），复盘页用它检验体检规则准不准。
+//! 这里只记录毛收益（存在 `signal_sample` 表），扣成本和统计在复盘分析时做（2026-12-04 起复盘页删掉了，
+//! 改成按需直接查库出报告）。实时样本还带着告警时的体检结果（`checkup`），用来检验体检规则准不准。
+//! 历史扫描由 `POST /api/signals/scan` 触发（页面上没有入口）。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex};
 
-use super::exits::{outcome, FOLLOW_MINUTES, HORIZONS, PLANS};
+use super::exits::{outcome, FOLLOW_MINUTES};
 use super::fetcher::Fetcher;
 use super::job::Job;
 use super::{percent, round, volatility_before};
@@ -49,6 +50,7 @@ const REQUEST_GAP: Duration = Duration::from_millis(650);
 const LIVE_DELAY_MS: i64 = (FOLLOW_MINUTES + 2) * MINUTE;
 const LIVE_BATCH: i64 = 10;
 const LIVE_ATTEMPTS: u32 = 3;
+#[cfg(test)]
 const SAMPLE_LIMIT: i64 = 10_000;
 /// Liquidations in this window before a signal are recorded as a feature.
 const LIQUIDATION_WINDOW: i64 = 5 * MINUTE;
@@ -222,7 +224,7 @@ fn detect(bars: &[Bar], params: &ScanParams, from: i64) -> Vec<Detection> {
             let total = sum[to + 1] - sum[from_index];
             let variance = (squares[to + 1] - squares[from_index] - total * total / count) / (count - 1.0);
             let sigma = variance.max(0.0).sqrt();
-            if !(sigma > 0.0) || change.abs() < params.z_score * sigma * (window as f64).sqrt() {
+            if sigma.is_nan() || sigma <= 0.0 || change.abs() < params.z_score * sigma * (window as f64).sqrt() {
                 continue;
             }
         }
@@ -292,22 +294,7 @@ impl Signals {
         Ok(signals)
     }
 
-    /// Samples of one source plus the scan state, for the page.
-    pub async fn snapshot(&self, source: &str) -> Result<Value, String> {
-        let samples = self
-            .samples(source)
-            .map_err(|_| "无法读取信号样本。".to_owned())?;
-        let scan = self.scan.snapshot().await;
-        Ok(json!({
-            "source": source,
-            "samples": samples,
-            "scan": scan,
-            "barriers": PLANS.iter().map(|plan| plan.describe()).collect::<Vec<_>>(),
-            "horizons": HORIZONS,
-            "archive": self.fetch.shared_history().status_in_background().await,
-        }))
-    }
-
+    #[cfg(test)]
     fn samples(&self, source: &str) -> crate::store::Result<Vec<Value>> {
         let db = self.store.db()?;
         let mut query = db.prepare_cached(
@@ -571,7 +558,7 @@ impl Signals {
             quote_volume_24h,
         });
         let mut result = result;
-        if let Some(checkup) = crate::review::compact_checkup(&spike["checkup"]) {
+        if let Some(checkup) = compact_checkup(&spike["checkup"]) {
             result["checkup"] = checkup;
         }
         if trades.is_none() {
@@ -622,6 +609,15 @@ fn sample(
 }
 
 /// Background loop: evaluates finished live alerts once a minute until shutdown.
+/// 样本里只存体检的精简版：加分 / 减分个数、每项结论和原始数字。
+fn compact_checkup(checkup: &Value) -> Option<Value> {
+    let items = checkup["items"].as_array()?;
+    let tones: serde_json::Map<String, Value> = items.iter()
+        .filter_map(|item| Some((item["key"].as_str()?.to_owned(), item["tone"].clone())))
+        .collect();
+    Some(json!({"plus": checkup["plus"], "minus": checkup["minus"], "tones": tones, "facts": checkup["facts"]}))
+}
+
 pub async fn supervise(signals: Arc<Signals>, mut stop: watch::Receiver<bool>) {
     while !*stop.borrow() {
         signals.evaluate_due().await;
@@ -736,9 +732,8 @@ mod tests {
         signals.save(&json!({"id": id, "source": "live", "symbol": "BTCUSDT", "time": old}), "done").unwrap();
         assert_eq!(signals.due_spikes().unwrap().len(), 1);
         signals.save(&json!({"id": "scan:x", "source": "scan", "symbol": "X", "time": 1}), "done").unwrap();
-        let live = signals.snapshot("live").await.unwrap();
-        assert_eq!(live["samples"].as_array().unwrap().len(), 1);
-        assert_eq!(live["scan"]["status"], "idle");
+        assert_eq!(signals.samples("live").unwrap().len(), 1);
+        assert_eq!(signals.scan.snapshot().await["status"], "idle");
         assert!(ScanParams { days: 180, top: 10, percent: 3.0, window_minutes: 1, z_score: 0.0 }.validate().is_ok());
         assert!(ScanParams { days: 366, top: 10, percent: 3.0, window_minutes: 1, z_score: 0.0 }.validate().is_err());
         assert!(ScanParams { days: 7, top: 10, percent: 3.0, window_minutes: 1, z_score: 0.5 }.validate().is_err());

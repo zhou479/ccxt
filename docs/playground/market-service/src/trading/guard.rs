@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(issues[0].level, "critical");
         // 止损在、数量对：没有问题。
         let protected = vec![algos[0].clone(), json!({"symbol": "BTCUSDT", "positionSide": "LONG", "orderType": "STOP_MARKET"})];
-        assert!(reconcile(&[open.clone()], &positions[..1], &[], &protected, 100_000).is_empty());
+        assert!(reconcile(std::slice::from_ref(&open), &positions[..1], &[], &protected, 100_000).is_empty());
         // 数量差太多。
         let bigger = vec![json!({"symbol": "BTCUSDT", "positionSide": "LONG", "positionAmt": "0.02"})];
         let issues = reconcile(&[open], &bigger, &[], &protected, 100_000);

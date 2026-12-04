@@ -1,0 +1,448 @@
+// 「策略」页签（参考 arb-bot 的策略页）：一张表列出最近的告警（同一个币 15 分钟内连续的合成一行），
+// 每行除了告警数字和体检，还有「条件」（候选条件过没过）和「追 / 反」（后台预检能不能下单）。
+// 候选条件有总开关：开着时表里只显示有效时间内、满足全部条件的告警，只有这些能下单；关掉时显示全部告警，有效时间内的都能下单。
+// 左边表格只放价格对比和状态（告警价、现价、告警后涨跌；状态 ✓ 预检 / ✗ 预检）；右边常驻「开仓计划」栏（参考 arb-bot，跟着页面滚动时贴在顶栏下面），点一行在这里看详情，
+// 再点同一行、点「✕」或按 Esc 取消选中。详情栏里：关键数字 → 候选条件 → 选方向（追 / 反）→ 预检和下单计划 → 下单 → 告警和体检分析 → 走势和盘口 → 持币集中度（点了才查）。
+// 判断都在后端（src/desk.rs），这里只排版。条件和参数的表单只画一次，自动刷新不会冲掉正在输入的内容。
+
+import { $, delegate, latest } from "../core.js";
+import { ago, emptyState, fixed, html, percent, sectionHead } from "../util.js";
+import { ALERT_HEAD, alertCells, alertFactsView, alertGroups, alertSummaryView, coinView, loadCoin } from "./alerts.js";
+import { holdersView, loadHolders, rememberHoldersFold } from "./holders.js";
+
+const MODE = { off: "未开启下单", demo: "模拟盘", live: "实盘" };
+const PAGE = 20;
+/** 预检结果超过这么久就不能直接下单，要重新预检。 */
+const PLAN_FRESH_MS = 30_000;
+const SIDE = { long: "做多", short: "做空" };
+
+const state = {
+  data: null, error: "", monitor: null, monitorError: "",
+  direction: "all", plusOnly: false, shown: PAGE,
+  selected: null, side: null,
+  dirty: false, saving: false, formMessage: "",
+  plan: null, planAt: 0, planError: "", busy: false, confirm: "", result: null,
+};
+
+const CONDITIONS = [
+  ["freshMinutes", "告警", "分钟内", "多久之内的告警能下单（5–120）"],
+  ["minPlus", "加分 ≥", "项", "体检加分至少几项（0–6）"],
+  ["maxMinus", "减分 ≤", "项", "体检减分最多几项（0–6）"],
+  ["maxFundingPercent", "|资金费率| ≤", "%", "资金费率绝对值上限"],
+  ["minTurnoverWan", "24h 成交 ≥", "万", "24 小时成交额下限（万 USDT）"],
+];
+const ORDER = [
+  ["notional", "金额", "USDT"],
+  ["leverage", "杠杆", "倍"],
+  ["stopLossPercent", "止损", "%"],
+  ["takeProfitPercent", "止盈", "%"],
+  ["holdMinutes", "最长持有", "分钟"],
+];
+
+const skeleton = () => html`
+  ${sectionHead({ eyebrow: "strategy · 策略", title: "策略", description: "最近的告警和体检都在这张表里，后台轮流预检能不能下单。点一行，从右边看条件、选方向、看下单计划再下单，下面还有体检分析、走势和盘口。条件是经验判断，没经过历史检验，只做手动下单。" })}
+  <form class="card rule-bar" id="desk-form" novalidate>
+    <div class="controls">
+      <button type="button" class="btn small" id="desk-toggle" disabled>候选条件</button>
+      <span id="desk-conditions" class="controls">
+        ${CONDITIONS.map(([key, label, unit, help]) => html`<label title="${help}">${label} <input class="mini" data-field="${key}" inputmode="decimal" aria-label="${help}"> ${unit}</label>`)}
+        <label><input type="checkbox" data-field="requireOiUp"> 持仓量要增加</label>
+        <label><input type="checkbox" data-field="skipBtcDriven"> 排除跟大盘走的</label>
+      </span>
+    </div>
+    <div class="controls">
+      <strong>下单参数</strong>
+      ${ORDER.map(([key, label, unit]) => html`<label>${label} <input class="mini" data-field="${key}" inputmode="decimal" aria-label="${label}（${unit}）"> ${unit}</label>`)}
+      <span class="muted">方向每次下单时手选</span>
+      <button type="submit" class="btn small primary" id="desk-save" hidden>保存</button>
+      <button type="button" class="btn small ghost" id="desk-revert" hidden>撤销</button>
+      <span id="desk-message" class="muted"></span>
+    </div>
+  </form>
+  <div class="desk-layout" id="desk-layout">
+    <div id="desk-list"></div>
+    <aside id="desk-drawer" class="card desk-side" aria-label="开仓计划"></aside>
+  </div>`;
+
+/** 表单 ↔ 配置。成交额在页面上用「万」，存的是 USDT。条件开关不在表单里，点按钮马上保存。 */
+function fillForm(config) {
+  const values = { ...config.conditions, ...config.order, minTurnoverWan: config.conditions.minTurnover24h / 1e4 };
+  for (const input of document.querySelectorAll("#desk-form [data-field]")) {
+    const value = values[input.dataset.field];
+    if (input.type === "checkbox") input.checked = Boolean(value); else input.value = value ?? "";
+  }
+}
+
+function readForm() {
+  const value = (key) => {
+    const input = document.querySelector(`#desk-form [data-field="${key}"]`);
+    return input.type === "checkbox" ? input.checked : Number(input.value);
+  };
+  return {
+    conditions: {
+      enabled: state.data?.config.conditions.enabled ?? true,
+      freshMinutes: Math.trunc(value("freshMinutes")), minPlus: Math.trunc(value("minPlus")), maxMinus: Math.trunc(value("maxMinus")),
+      requireOiUp: value("requireOiUp"), maxFundingPercent: value("maxFundingPercent"),
+      minTurnover24h: value("minTurnoverWan") * 1e4, skipBtcDriven: value("skipBtcDriven"),
+    },
+    order: {
+      notional: value("notional"), leverage: Math.trunc(value("leverage")), stopLossPercent: value("stopLossPercent"),
+      takeProfitPercent: value("takeProfitPercent"), holdMinutes: Math.trunc(value("holdMinutes")),
+    },
+  };
+}
+
+/** 追 = 顺着异动方向，反 = 反着做。和后端 desk::side_for 一致。 */
+const sideFor = (change, follow) => ((change > 0) === follow ? "long" : "short");
+const conditionsOn = () => state.data?.config.conditions.enabled !== false;
+
+function precheckTag(precheck, label) {
+  if (!precheck) return html`<span class="tag missing">${label}</span>`;
+  return precheck.ok ? html`<span class="tag up">✓ ${label}</span>` : html`<span class="tag down">✗ ${label}</span>`;
+}
+
+/** 告警组 + 对应的候选（只有有效时间内、每个币最新那一组告警才有候选）。按筛选条件过滤。 */
+function rows() {
+  const candidates = new Map((state.data?.candidates ?? []).map((candidate) => [String(candidate.alertId), candidate]));
+  return alertGroups(state.monitor?.records).map((group) => ({ group, candidate: candidates.get(String(group.records[0].id)) ?? null }))
+    .filter(({ group, candidate }) => {
+      const event = group.records[0].event;
+      if (state.direction === "up" && event.change <= 0) return false;
+      if (state.direction === "down" && event.change >= 0) return false;
+      if (state.plusOnly) {
+        const checkup = event.context?.checkup;
+        if (!checkup || checkup.plus <= checkup.minus) return false;
+      }
+      return !conditionsOn() || candidate?.meets === true;
+    });
+}
+
+/** 状态（参考 arb-bot）：✓ 预检 = 追或反任一方向能下单；✗ 预检 = 两个方向都不能；还没查完是「预检中」，过了有效时间是「已过期」。 */
+function statusView(candidate, trading) {
+  if (!candidate) return html`<span class="tag missing">已过期</span>`;
+  if (!trading.enabled) return html`<span class="tag missing">未开启下单</span>`;
+  if (!candidate.passed) return html`<span class="tag down">✗ 条件</span>`;
+  const checks = [candidate.prechecks.long, candidate.prechecks.short];
+  if (checks.some((check) => check?.ok)) return html`<span class="tag up">✓ 预检</span>`;
+  if (checks.every(Boolean)) return html`<span class="tag down">✗ 预检</span>`;
+  return html`<span class="tag missing">预检中</span>`;
+}
+
+function rowView({ group, candidate }, trading) {
+  return html`<tr class="alert-tr${state.selected === group.id ? " open" : ""}${candidate ? "" : " dim"}" data-action="select" data-id="${group.id}">
+    ${alertCells(group, state.data?.prices)}
+    <td>${statusView(candidate, trading)}</td>
+  </tr>`;
+}
+
+function listView() {
+  if (state.error) return html`<div class="notice error">${state.error}</div>`;
+  if (state.monitorError) return html`<div class="notice error">${state.monitorError}</div>`;
+  const data = state.data;
+  if (!data || !state.monitor) return html`<div class="card"><p class="muted">正在读取…</p></div>`;
+  const trading = data.trading;
+  const order = data.config.order;
+  const fresh = data.config.conditions.freshMinutes;
+  const list = rows();
+  const meets = data.candidates.filter((candidate) => candidate.meets).length;
+  const checked = data.candidates.flatMap((row) => [row.prechecks.long, row.prechecks.short]).filter(Boolean);
+  const seg = (value, label) => html`<button type="button" class="${state.direction === value ? "on" : ""}" data-action="direction" data-value="${value}">${label}</button>`;
+  return html`<div class="card">
+    <div class="controls">
+      <span class="seg">${seg("all", "全部")}${seg("up", "上涨")}${seg("down", "下跌")}</span>
+      <label><input type="checkbox" data-action="plus-only" ${state.plusOnly ? "checked" : ""}> 只看加分多于减分</label>
+      <span class="grow"></span>
+      <span class="muted">${conditionsOn()
+        ? `条件开着：只显示最近 ${fresh} 分钟内满足全部条件的（${meets} / ${data.candidates.length} 个币）`
+        : `条件关着：显示全部告警，最近 ${fresh} 分钟内的 ${data.candidates.length} 个币能下单`}</span>
+    </div>
+    <p class="muted">${trading.enabled
+      ? html`后台预检（${fixed(order.notional, 2)} USDT · ${order.leverage}x · ${MODE[trading.mode]}）：有效时间内每个币的「追」「反」两个方向都查，
+        走一遍和下单前一样的检查。已查 ${checked.length} 个，✓ 能下单 ${checked.filter((item) => item.ok).length} · ✗ 不能 ${checked.filter((item) => !item.ok).length}；
+        能下单的 90 秒重查，其余 3 分钟重查，下单前会再查一遍。`
+      : html`<span class="down">还没开启下单，不做交易预检。</span>先在顶栏「模式」选择模拟盘或实盘。`}</p>
+    ${list.length ? html`<div class="table-wrap alert-table"><table>
+      <thead><tr>${ALERT_HEAD}<th>状态</th></tr></thead>
+      <tbody>${list.slice(0, state.shown).map((row) => rowView(row, trading))}</tbody>
+    </table></div>
+    ${list.length > state.shown ? html`<div class="controls"><button type="button" class="btn" data-action="more">再显示 ${Math.min(PAGE, list.length - state.shown)} 行</button></div>` : ""}`
+      : emptyState(conditionsOn() ? "现在没有满足条件的告警" : "没有告警",
+        conditionsOn() ? `最近 ${fresh} 分钟内没有满足全部候选条件的告警。可以放宽条件，或关掉条件开关看全部告警。`
+          : "异动监控运行后，价格和成交额都达标的异动会出现在这里，每条附一份体检。异动监控在「异动」页签启停。")}
+  </div>`;
+}
+
+function planView(plan) {
+  return html`<div class="confirm-box">
+    <div class="kv"><span>${plan.symbol} ${SIDE[plan.side]} · ${MODE[plan.mode]}</span><strong>${fixed(plan.amount, 6)} 个 ≈ ${fixed(plan.notional, 2)} USDT</strong></div>
+    <div class="kv"><span>最优价 / 限价（最多差 ${fixed(plan.maxSlippagePercent, 2)}%）</span><strong>${fixed(plan.bestPrice, 8)} / ${fixed(plan.limitPrice, 8)}</strong></div>
+    <div class="kv"><span>按盘口预估成交价</span><strong>${fixed(plan.expectedPrice, 8)}（滑点 ${percent(plan.expectedSlippagePercent, 3)}）</strong></div>
+    <div class="kv"><span>保证金 / 账户可用</span><strong>${fixed(plan.margin, 2)} / ${plan.available === null ? "读不到" : fixed(plan.available, 2)} USDT · ${plan.leverage} 倍</strong></div>
+    <div class="kv"><span>止损 / 止盈（按预估价算）</span><strong>${fixed(plan.stopLoss, 8)} / ${fixed(plan.takeProfit, 8)}</strong></div>
+    <div class="kv"><span>最长持有</span><strong>${plan.maxHoldMinutes} 分钟</strong></div>
+    ${(plan.warnings ?? []).map((warning) => html`<div class="notice warn">${warning}</div>`)}
+  </div>`;
+}
+
+/** 选中的告警组和它的候选。 */
+function selection() {
+  const group = alertGroups(state.monitor?.records).find((item) => item.id === state.selected);
+  if (!group) return null;
+  const candidate = (state.data?.candidates ?? []).find((item) => String(item.alertId) === String(group.records[0].id)) ?? null;
+  return { group, candidate };
+}
+
+function orderView(candidate) {
+  const trading = state.data.trading;
+  const follow = sideFor(candidate.change, true);
+  const fade = sideFor(candidate.change, false);
+  const precheck = state.side ? candidate.prechecks[state.side] : null;
+  const fresh = state.plan && state.plan.side === state.side && Date.now() - state.planAt < PLAN_FRESH_MS;
+  const canOrder = trading.enabled && candidate.passed && fresh && !state.busy && !state.dirty;
+  const blocked = !trading.enabled ? "还没开启下单：先在顶栏「模式」选择模拟盘或实盘。"
+    : !candidate.passed ? "没满足全部候选条件，不能下单（可以放宽条件，或关掉条件开关）。"
+    : state.dirty ? "下单参数改了还没保存，先保存。" : "";
+  return html`
+    <h3 class="panel-title">候选条件 ${candidate.meets ? html`<span class="tag up">全部满足</span>` : html`<span class="tag down">有不满足的</span>`}
+      ${conditionsOn() ? "" : html`<span class="muted">条件开关关着，只作参考</span>`}</h3>
+    <ul class="check-list">${candidate.checks.map((check) => html`<li class="${check.pass ? "pass" : "fail"}"><span>${check.pass ? "✓" : "✗"}</span><span class="muted">${check.label}</span><span>${check.text}</span></li>`)}</ul>
+    <h3 class="panel-title">方向 ${trading.enabled ? html`<span class="alert-score">${precheckTag(candidate.prechecks[follow], `追${SIDE[follow].slice(1)}`)}${precheckTag(candidate.prechecks[fade], `反${SIDE[fade].slice(1)}`)}</span>
+      <span class="muted">后台预检</span>` : ""}</h3>
+    <div class="controls">
+      <span class="seg">
+        <button type="button" class="${state.side === follow ? "on" : ""}" data-action="side" data-side="${follow}">追 · ${SIDE[follow]}</button>
+        <button type="button" class="${state.side === fade ? "on" : ""}" data-action="side" data-side="${fade}">反 · ${SIDE[fade]}</button>
+      </span>
+      ${state.side && trading.enabled ? html`<button type="button" class="btn small" data-action="preview" ${state.busy || state.dirty ? "disabled" : ""}>${state.busy && !state.plan ? "正在预检…" : "重新预检"}</button>` : ""}
+    </div>
+    ${!state.side ? html`<p class="muted">先选方向：追 = 顺着异动方向，反 = 反着做，没有默认值。体检是按顺着异动方向判断的，选「反」时加分项对你可能是减分。</p>` : ""}
+    ${state.side && trading.enabled && !state.plan && !state.planError && precheck
+      ? html`<p class="muted">后台预检（${ago(precheck.at)}）：${precheck.ok ? "能下单" : precheck.reason}</p>` : ""}
+    ${state.planError ? html`<div class="notice error">预检不过：${state.planError}</div>` : ""}
+    ${state.plan && state.plan.side === state.side ? html`
+      <h3 class="panel-title">下单计划 <span class="muted">${fresh ? "刚刚预检" : "已经超过 30 秒，下单前要重新预检"}</span></h3>
+      ${planView(state.plan)}
+      ${state.plan.confirmRequired ? html`<p><label for="desk-confirm">实盘，请输入 ${candidate.symbol} 确认：</label> <input id="desk-confirm" autocomplete="off" value="${state.confirm}"></p>` : ""}
+      <div class="controls">
+        <button type="button" class="btn danger" data-action="order" ${canOrder ? "" : "disabled"}>${state.busy ? "正在下单…" : `确认${SIDE[state.side]}`}</button>
+        <span class="muted">限价 IOC：吃不到就不成交；成交后马上挂止损止盈，挂不上会立刻平掉。</span>
+      </div>` : ""}
+    ${state.side && blocked ? html`<div class="notice warn">${blocked}</div>` : ""}
+    ${state.result ? html`<div class="notice ${state.result.kind}">${state.result.text}</div>` : ""}`;
+}
+
+function drawerView() {
+  if (!state.selected) {
+    return html`<div class="side-empty"><h2 class="card-title">开仓计划</h2>
+      <p class="muted">在左边选一个币，这里会给出关键数字、候选条件、追 / 反两个方向的预检和下单计划，以及体检分析、走势和盘口。</p></div>`;
+  }
+  const picked = selection();
+  if (!picked) return html`<div class="drawer-head"><span class="muted">这串告警已经不在列表里了。</span><span class="grow"></span>
+    <button type="button" class="drawer-close" data-action="close" aria-label="取消选中">✕</button></div>`;
+  const { group, candidate } = picked;
+  const event = group.records[0].event;
+  return html`<div class="drawer-head">
+      <h2 class="card-title">${event.symbol}</h2>
+      <span class="${event.change > 0 ? "up" : "down"}">${percent(event.change)}</span>
+      <span class="muted">${event.seconds}s·${event.level}级 · ${ago(event.time)}</span>
+      <span class="grow"></span>
+      <button type="button" class="drawer-close" data-action="close" aria-label="取消选中">✕</button>
+    </div>
+    ${alertFactsView(group)}
+    ${candidate ? orderView(candidate)
+      : html`<div class="notice">这串告警已经超过 ${state.data?.config.conditions.freshMinutes ?? 30} 分钟（候选有效时间），不能下单，只能看。</div>`}
+    <h3 class="panel-title">体检分析</h3>
+    ${alertSummaryView(group)}
+    <h3 class="panel-title">走势和盘口</h3>
+    ${coinView(event.symbol)}
+    <h3 class="panel-title">持币集中度</h3>
+    ${holdersView(event.symbol)}`;
+}
+
+function paint(ctx) {
+  ctx.setHtmlIfChanged($("desk-list"), listView());
+  const drawer = $("desk-drawer");
+  drawer.classList.toggle("empty", !state.selected);
+  // 正在输入实盘确认词时不重画面板，免得输入框被换掉、光标丢失。
+  if (document.activeElement?.id !== "desk-confirm") ctx.setHtmlIfChanged(drawer, drawerView());
+  const on = conditionsOn();
+  const toggle = $("desk-toggle");
+  toggle.textContent = `候选条件：${on ? "开" : "关"}`;
+  toggle.className = `btn small ${on ? "primary" : "ghost"}`;
+  toggle.disabled = !state.data || state.saving;
+  $("desk-conditions").classList.toggle("off", !on);
+  for (const input of document.querySelectorAll("#desk-conditions [data-field]")) input.disabled = !on;
+  $("desk-save").hidden = !state.dirty;
+  $("desk-revert").hidden = !state.dirty;
+  $("desk-save").disabled = state.saving;
+  $("desk-message").textContent = state.formMessage;
+}
+
+async function load(ctx) {
+  const ticket = latest("desk");
+  const [desk, monitor] = await Promise.allSettled([ctx.getJson("/api/desk"), ctx.getJson("/api/markets/background-monitor")]);
+  if (!ticket.current()) return;
+  if (desk.status === "fulfilled") {
+    state.data = desk.value;
+    state.error = "";
+    if (!state.dirty) fillForm(desk.value.config);
+  } else {
+    state.error = desk.reason instanceof Error ? desk.reason.message : "读取失败";
+  }
+  if (monitor.status === "fulfilled") {
+    state.monitor = monitor.value;
+    state.monitorError = "";
+  } else {
+    state.monitorError = monitor.reason instanceof Error ? monitor.reason.message : "告警读取失败";
+  }
+  paint(ctx);
+  const picked = selection();
+  if (picked) void loadCoin(ctx, () => paint(ctx), picked.group.records[0].event.symbol);
+}
+
+function resetPlan() {
+  state.plan = null;
+  state.planError = "";
+  state.confirm = "";
+}
+
+async function saveConfig(ctx, config, message) {
+  state.saving = true;
+  paint(ctx);
+  const result = await ctx.api("/api/desk/config", "PUT", config);
+  state.saving = false;
+  if (result.ok) {
+    state.data = result.body;
+    state.formMessage = message;
+    resetPlan();
+    return true;
+  }
+  state.formMessage = result.error;
+  paint(ctx);
+  return false;
+}
+
+async function preview(ctx) {
+  const picked = selection();
+  if (!state.side || !picked?.candidate || !state.data?.trading.enabled) return;
+  state.busy = true;
+  resetPlan();
+  state.result = null;
+  paint(ctx);
+  const request = { symbol: picked.candidate.symbol, side: state.side, accountRevision: state.data.trading.accountRevision };
+  const result = await ctx.api("/api/desk/preview", "POST", request);
+  state.busy = false;
+  if (result.ok && selection()?.candidate?.symbol === request.symbol && request.side === state.side) {
+    state.plan = result.body.plan;
+    state.planAt = Date.now();
+  } else if (!result.ok) {
+    state.planError = result.error;
+  }
+  await load(ctx);
+}
+
+async function order(ctx) {
+  const plan = state.plan;
+  if (!plan || state.busy) return;
+  const confirm = state.confirm.trim().toUpperCase();
+  if (plan.confirmRequired && confirm !== plan.symbol) {
+    state.result = { kind: "warn", text: `实盘下单请先输入 ${plan.symbol} 确认。` };
+    return paint(ctx);
+  }
+  state.busy = true;
+  paint(ctx);
+  const result = await ctx.api("/api/desk/order", "POST", {
+    symbol: plan.symbol, side: state.side, accountRevision: state.data.trading.accountRevision,
+    confirm: plan.confirmRequired ? confirm : undefined,
+  }, { timeout: 120_000 });
+  state.busy = false;
+  resetPlan();
+  if (result.ok) {
+    const trade = result.body.trade;
+    state.result = trade.status === "unfilled"
+      ? { kind: "warn", text: trade.exitReason ?? "限价内没有成交，没有开仓。" }
+      : { kind: "ok", text: "已下单并挂好止损止盈，到「持仓」页查看。" };
+  } else {
+    state.result = { kind: "error", text: `下单没有完成：${result.error}。先到「持仓」页和币安核对。` };
+  }
+  await load(ctx);
+}
+
+function close(ctx) {
+  state.selected = null;
+  state.side = null;
+  state.result = null;
+  resetPlan();
+  paint(ctx);
+}
+
+export default {
+  id: "strategy",
+  refreshMs: 5_000,
+  mount(root, ctx) {
+    ctx.setHtmlIfChanged(root, skeleton());
+    const form = $("desk-form");
+    form.addEventListener("input", () => { state.dirty = true; state.formMessage = ""; paint(ctx); });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (await saveConfig(ctx, readForm(), "已保存，后台预检按新参数重查。")) {
+        state.dirty = false;
+        fillForm(state.data.config);
+        paint(ctx);
+      }
+    });
+    $("desk-revert").addEventListener("click", () => {
+      state.dirty = false;
+      state.formMessage = "已撤销修改。";
+      if (state.data) fillForm(state.data.config);
+      paint(ctx);
+    });
+    // 条件开关：沿用已保存的条件和参数，只翻开关，不动正在编辑的草稿。
+    $("desk-toggle").addEventListener("click", async () => {
+      const saved = state.data?.config;
+      if (!saved) return;
+      const on = !saved.conditions.enabled;
+      if (await saveConfig(ctx, { ...saved, conditions: { ...saved.conditions, enabled: on } },
+        on ? "条件已打开：只有满足全部条件的告警能下单。" : "条件已关掉：有效时间内的告警都能下单，不再按条件拦。")) {
+        state.shown = PAGE;
+        paint(ctx);
+      }
+    });
+    delegate(root, "click", "[data-action]", (event, target) => {
+      const action = target.dataset.action;
+      if (action === "select") {
+        // 再点一次已经选中的行就收起。
+        if (state.selected === target.dataset.id) return close(ctx);
+        state.selected = target.dataset.id;
+        state.side = null;
+        state.result = null;
+        resetPlan();
+        paint(ctx);
+        $("desk-drawer").scrollTop = 0;
+        const picked = selection();
+        if (picked) void loadCoin(ctx, () => paint(ctx), picked.group.records[0].event.symbol);
+      } else if (action === "close") close(ctx);
+      else if (action === "holders") void loadHolders(ctx, () => paint(ctx), target.dataset.symbol);
+      else if (action === "direction") { state.direction = target.dataset.value; state.shown = PAGE; paint(ctx); }
+      else if (action === "more") { state.shown += PAGE; paint(ctx); }
+      else if (action === "side") {
+        state.side = target.dataset.side;
+        state.result = null;
+        void preview(ctx);
+      } else if (action === "preview") void preview(ctx);
+      else if (action === "order") void order(ctx);
+    });
+    delegate(root, "change", "[data-action]", (event, target) => {
+      if (target.dataset.action === "plus-only") { state.plusOnly = target.checked; state.shown = PAGE; paint(ctx); }
+    });
+    delegate(root, "input", "#desk-confirm", (event, target) => { state.confirm = target.value; });
+    root.addEventListener("toggle", rememberHoldersFold, true);
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.selected && !$("page-strategy").hidden) close(ctx);
+    });
+    paint(ctx);
+  },
+  async refresh(root, ctx) {
+    await load(ctx);
+  },
+};

@@ -81,7 +81,7 @@ body {
 }
 
 a { color: var(--sky-text); }
-code, .num, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+code, .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .num { white-space: nowrap; }
 .muted { color: var(--text-3); }
 .up { color: var(--positive-text); }
@@ -157,8 +157,6 @@ input.strip-input { width: 220px; height: 26px; font-size: 12px; }
 .section-head p { margin: 0; color: var(--text-2); }
 
 /* 两栏工作区：左边浏览和挑选，右边固定显示选中项的计划和操作。 */
-.workspace { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(360px, 1fr); gap: 14px; align-items: start; }
-.workspace > .side { position: sticky; top: 70px; display: grid; gap: 14px; }
 
 /* ─── 卡片、工具栏、统计卡 ─── */
 .card {
@@ -223,7 +221,6 @@ input[type="checkbox"] { height: auto; }
 .tag.warn { border-color: var(--warning); color: var(--warning-text); background: var(--warning-bg); }
 .tag.sky { border-color: var(--sky); color: var(--sky-text); background: var(--sky-bg); }
 .tag.missing { border-style: dashed; color: var(--text-3); }
-.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font: 600 10.5px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; background: var(--surface-3); color: var(--text-2); }
 .badge { display: inline-flex; align-items: center; padding: 1px 8px; border: 1px solid var(--border-strong); border-radius: 999px; font: 600 11px var(--mono); color: var(--text-2); }
 .badge.demo { border-color: var(--warning); background: var(--warning-bg); color: var(--warning-text); }
 .badge.live { border-color: var(--danger); background: var(--danger); color: #fff; }
@@ -252,10 +249,6 @@ tbody tr.selected { box-shadow: inset 2px 0 0 var(--coral); }
 tbody tr:last-child td { border-bottom: 0; }
 
 /* ─── 响应式 ─── */
-@media (max-width: 1100px) {
-  .workspace { grid-template-columns: 1fr; }
-  .workspace > .side { position: static; }
-}
 @media (max-width: 760px) {
   .topbar { flex-wrap: wrap; height: auto; padding: 8px 14px; gap: 8px; }
   .nav { order: 3; width: 100%; height: 34px; overflow-x: auto; }
@@ -269,7 +262,6 @@ tbody tr:last-child td { border-bottom: 0; }
 
 /* ─── 异动页：规则条、告警列表（一行一条，点开看体检和币种详情）─── */
 .stat-value.small { font-size: 16px; }
-.main-col { display: grid; gap: 14px; align-content: start; }
 .page-body { display: grid; gap: 14px; min-width: 0; }
 .rule-bar { display: grid; gap: 8px; }
 .rule-fields label { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
@@ -288,14 +280,6 @@ input.mini:disabled { opacity: 0.45; }
 .alert-time { color: var(--text-3); font-size: 12px; }
 .alert-change { font-weight: 600; }
 .alert-score { display: inline-flex; gap: 4px; }
-.alert-toggle { border: 0; background: none; color: var(--text-3); font: inherit; cursor: pointer; padding: 0 4px; }
-.alert-toggle:focus-visible { outline: 2px solid var(--sky); border-radius: 4px; }
-td.tone-plus { color: var(--positive-text); }
-td.tone-minus { color: var(--danger-text); }
-.alert-detail > td { white-space: normal; padding: 10px 14px 14px; }
-/* 表格比屏幕宽、横向滚动时，展开的详情仍然贴着可见区域显示，不被裁掉。 */
-.alert-detail-inner { position: sticky; left: 14px; max-width: min(1400px, calc(100vw - 76px)); }
-.alert-detail p { margin: 0 0 6px; }
 .checkup-items { margin: 2px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--border-subtle); }
 .checkup-items li { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--border-subtle); }
 .detail { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(260px, 1fr); gap: 16px; padding-top: 10px; border-top: 1px dashed var(--border); }
@@ -327,17 +311,12 @@ details.fold > * + * { margin-top: 10px; }
 /* ─── 策略页：表单 ─── */
 .form { display: grid; gap: 10px; }
 .form p { margin: 0; }
-.form-grid { display: grid; grid-template-columns: minmax(160px, max-content) minmax(0, 320px); justify-content: start; gap: 8px 14px; align-items: center; }
-.form-grid label { color: var(--text-2); }
-.form-grid .check { display: inline-flex; align-items: center; gap: 6px; }
-.form-grid input:disabled { opacity: 0.5; }
 input[aria-invalid="true"] { border-color: var(--danger); }
 
 @media (max-width: 900px) {
   .detail { grid-template-columns: 1fr; }
 }
 @media (max-width: 600px) {
-  .form-grid { grid-template-columns: 1fr; }
   .checkup-items li { grid-template-columns: 56px minmax(0, 1fr) auto; }
 }
 
@@ -360,9 +339,37 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 @media (max-width: 760px) { .trade-detail { grid-template-columns: 1fr; } }
 
 /* 复盘页 */
-.notice p.plain { margin: 0; line-height: 1.7; }
-.notice p.plain + p.plain { margin-top: 4px; }
-.subhead { margin: 14px 0 6px; font-size: 13px; font-weight: 600; }
-.subhead .muted { font-weight: 400; font-size: 12px; }
 /* 网格里的子元素默认不会比内容窄，宽表格会把整页撑开；允许缩小，让表格在 .table-wrap 里横向滚动。 */
 .page > *, details.fold > * { min-width: 0; }
+/* 合并行展开后的「这一串告警」小表 */
+.chain-table { width: auto; margin: 0 0 10px; font-size: 12px; }
+.chain-table td { padding: 3px 14px 3px 0; border: 0; }
+/* 「策略」页签：一张告警表，点一行从右边滑出面板（窄屏时占满宽度） */
+#desk-conditions.off { opacity: 0.45; }
+.alert-table tbody tr.alert-tr.dim td { opacity: 0.55; }
+.alert-table tbody tr.alert-tr.dim.open td { opacity: 1; }
+.alert-table tbody tr.alert-tr.open { box-shadow: inset 3px 0 0 var(--danger); }
+/* 右边常驻「开仓计划」栏（参考 arb-bot）：跟着页面滚动时贴在顶栏下面，自己内部滚动，标题栏（带 ✕）一直在最上面。
+   窄屏时没选币就不显示，选了币放到表格上方。 */
+/* 左右大约 6:4，和 arb-bot 策略页差不多。 */
+.desk-layout { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(380px, 1fr); gap: 16px; align-items: start; }
+.desk-side { position: sticky; top: 64px; max-height: calc(100vh - 80px); overflow-y: auto; padding-top: 0; }
+.side-empty { padding: 28px 4px; text-align: center; }
+.side-empty p { margin: 6px 0 0; font-size: 12.5px; }
+.fact-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 16px; margin: 10px 0 2px; font-size: 12.5px; }
+.drawer-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 10px; margin: 0 -2px; padding: 12px 2px 8px;
+  border-bottom: 1px solid var(--border-subtle); background: var(--surface); }
+.drawer-head .card-title { margin: 0; }
+.drawer-close { width: 26px; height: 26px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--text-3); cursor: pointer; }
+.drawer-close:hover { color: var(--text); border-color: var(--border-strong); }
+.desk-side .detail { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 1100px) {
+  .desk-layout { grid-template-columns: minmax(0, 1fr); }
+  .desk-side { order: -1; position: static; max-height: none; }
+  .desk-side.empty { display: none; }
+}
+.panel-title { margin: 14px 0 6px; font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.check-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--border-subtle); font-size: 12.5px; }
+.check-list li { display: grid; grid-template-columns: 16px 64px minmax(0, 1fr); gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border-subtle); }
+.check-list li.pass > :first-child { color: var(--positive-text); }
+.check-list li.fail > :first-child, .check-list li.fail > :last-child { color: var(--danger-text); }

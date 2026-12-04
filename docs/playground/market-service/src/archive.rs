@@ -11,15 +11,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::watch;
-use tokio_tungstenite::tungstenite::Message;
 
 use crate::binance::{number, Endpoint};
 use crate::history::{History, Kind, Liquidation};
 use crate::now_ms;
 use crate::research::fetcher::Fetcher;
+use crate::streams::{Event as StreamEvent, Streams};
 
 const MINUTE: i64 = 60_000;
 const SNAPSHOT_MS: i64 = 5 * MINUTE;
@@ -29,20 +28,19 @@ const BACKFILL_START_MS: i64 = 2 * 86_400_000;
 /// Archive requests are paced slower than scans, so both can run at once within Binance's limits.
 const ARCHIVE_GAP: Duration = Duration::from_millis(1_200);
 pub(crate) const LIQUIDATION_STREAM: &str = "wss://fstream.binance.com/market/ws/!forceOrder@arr";
-/// Binance pings about every three minutes; a quiet connection beyond this is treated as dead.
-const STREAM_IDLE: Duration = Duration::from_secs(300);
+/// 强平单攒这么久写一次库。
 const FLUSH_EVERY: Duration = Duration::from_secs(5);
 
 pub fn enabled() -> bool {
     std::env::var("PLAYGROUND_ARCHIVE").as_deref() != Ok("0")
 }
 
-pub async fn supervise(history: Arc<History>, stop: watch::Receiver<bool>) {
+pub async fn supervise(history: Arc<History>, streams: Arc<Streams>, stop: watch::Receiver<bool>) {
     let fetch = Fetcher::new(Arc::clone(&history), stop.clone(), ARCHIVE_GAP);
     tokio::join!(
         snapshots(&fetch, stop.clone()),
         backfill(&fetch, stop.clone()),
-        liquidations(&history, stop),
+        liquidations(&history, &streams, stop),
     );
 }
 
@@ -122,47 +120,45 @@ fn ratio_points(rows: &[Value], long: &str, short: &str) -> Vec<(i64, f64)> {
         .collect()
 }
 
-/// Receives every forced liquidation while connected and records the connected periods.
-async fn liquidations(history: &History, mut stop: watch::Receiver<bool>) {
-    while !*stop.borrow() {
-        let connected = tokio::time::timeout(Duration::from_secs(10), crate::monitor::connect_stream(LIQUIDATION_STREAM)).await;
-        if let Ok(Ok(mut socket)) = connected {
-            let Ok(session) = history.start_session(now_ms()) else {
-                return;
-            };
-            let mut pending = Vec::new();
-            let mut flush = tokio::time::interval(FLUSH_EVERY);
-            loop {
-                tokio::select! {
-                    frame = tokio::time::timeout(STREAM_IDLE, socket.next()) => {
-                        let Ok(Some(Ok(frame))) = frame else { break };
-                        match frame {
-                            Message::Text(text) => pending.extend(parse_liquidation(&text)),
-                            Message::Ping(_) => {
-                                if socket.flush().await.is_err() {
-                                    break;
-                                }
-                            }
-                            Message::Close(_) => break,
-                            _ => {}
-                        }
-                    }
-                    _ = flush.tick() => {
-                        if history.save_liquidations(&pending).is_ok() {
-                            pending.clear();
-                        }
-                        let _ = history.touch_session(session, now_ms());
-                    }
-                    _ = stop.changed() => break,
-                }
-            }
-            let _ = history.save_liquidations(&pending);
+/// Receives every forced liquidation from the shared stream and records the connected periods
+/// (a session ends on a gap, so「没有爆仓」和「没在接收」分得开).
+async fn liquidations(history: &History, streams: &Streams, mut stop: watch::Receiver<bool>) {
+    let mut events = streams.liquidations.subscribe();
+    let mut session = streams.liquidations.connected().then(|| history.start_session(now_ms()).ok()).flatten();
+    let mut pending = Vec::new();
+    let mut flush = tokio::time::interval(FLUSH_EVERY);
+    let save = |pending: &mut Vec<Liquidation>, session: Option<i64>| {
+        if history.save_liquidations(pending).is_ok() {
+            pending.clear();
+        }
+        if let Some(session) = session {
             let _ = history.touch_session(session, now_ms());
         }
-        if !wait(&mut stop, Duration::from_secs(5)).await {
-            return;
+    };
+    loop {
+        tokio::select! {
+            event = events.next() => match event {
+                Some(StreamEvent::Frame(order)) => {
+                    if session.is_none() {
+                        session = history.start_session(now_ms()).ok();
+                    }
+                    pending.push(order);
+                }
+                Some(StreamEvent::Connected) => {
+                    save(&mut pending, session);
+                    session = history.start_session(now_ms()).ok();
+                }
+                Some(StreamEvent::Gap) => {
+                    save(&mut pending, session);
+                    session = None;
+                }
+                None => break,
+            },
+            _ = flush.tick() => save(&mut pending, session),
+            _ = stop.changed() => break,
         }
     }
+    save(&mut pending, session);
 }
 
 pub(crate) fn parse_liquidation(text: &str) -> Option<Liquidation> {

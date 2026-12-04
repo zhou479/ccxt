@@ -3,6 +3,7 @@ mod binance;
 mod checkup;
 mod coin;
 mod coins;
+mod desk;
 mod config;
 mod health;
 mod history;
@@ -12,9 +13,9 @@ mod monitor;
 mod radar;
 mod notifications;
 mod research;
-mod review;
 mod routes;
 mod store;
+mod streams;
 mod strategy;
 mod test_strategy;
 mod tokenomics;
@@ -80,20 +81,6 @@ fn exchange_error_kind(message: &str) -> Option<&str> {
     (!kind.is_empty() && kind.bytes().all(|byte| byte.is_ascii_alphabetic())).then_some(kind)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::exchange_error_kind;
-
-    #[test]
-    fn recognizes_ccxt_error_messages_only() {
-        assert_eq!(exchange_error_kind("[MarginModeAlreadySet] binanceusdm {\"code\":-4046}"), Some("MarginModeAlreadySet"));
-        assert_eq!(exchange_error_kind("[InvalidOrder] too small"), Some("InvalidOrder"));
-        assert_eq!(exchange_error_kind("index out of bounds"), None);
-        assert_eq!(exchange_error_kind("[] empty"), None);
-        assert_eq!(exchange_error_kind("[not an error] x"), None);
-    }
-}
-
 async fn run() -> store::Result<()> {
     let address = std::env::var("PLAYGROUND_MARKET_SERVICE_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_owned());
     let listener = TcpListener::bind(&address)
@@ -155,26 +142,42 @@ async fn run() -> store::Result<()> {
     // 后台任务都由 health::supervise 守着：崩溃会记下原因并在 5 秒后重启，/healthz 能看到。
     let mut tasks = Vec::new();
     // Data Binance keeps only briefly (or never) is archived for later factor research.
+    // 币安公开推送（行情、强平）共享连接：每种只连一条，分发给监控、雷达和存档。
+    let streams = Arc::new(streams::Streams::new());
+    {
+        let (streams, stop) = (Arc::clone(&streams), stopped.clone());
+        tasks.push(health::supervise(Arc::clone(&health), "行情推送", stopped.clone(), move || {
+            streams::supervise(Arc::clone(&streams), stop.clone())
+        }));
+    }
     if let Some(history) = history.clone().filter(|_| archive::enabled()) {
-        let stop = stopped.clone();
+        let (streams, stop) = (Arc::clone(&streams), stopped.clone());
         tasks.push(health::supervise(Arc::clone(&health), "实时存档", stopped.clone(), move || {
-            archive::supervise(Arc::clone(&history), stop.clone())
+            archive::supervise(Arc::clone(&history), Arc::clone(&streams), stop.clone())
         }));
     }
     // 异动监控中心的实时雷达（只看不下单）。
     let radar = store
         .as_ref()
         .filter(|_| radar::enabled())
-        .map(|store| Arc::new(radar::Radar::new(Arc::clone(&binance), Arc::clone(store))));
+        .map(|store| Arc::new(radar::Radar::new(Arc::clone(&binance), Arc::clone(store), history.clone())));
     if let Some(radar) = radar.clone() {
-        let stop = stopped.clone();
+        let (streams, stop) = (Arc::clone(&streams), stopped.clone());
         tasks.push(health::supervise(Arc::clone(&health), "实时雷达", stopped.clone(), move || {
-            radar::supervise(Arc::clone(&radar), stop.clone())
+            radar::supervise(Arc::clone(&radar), Arc::clone(&streams), stop.clone())
+        }));
+    }
+    // 「策略」页签：异动候选、后台预检、手动下单。
+    let desk = store.as_ref().zip(trader.as_ref()).map(|(store, trader)| Arc::new(desk::Desk::new(Arc::clone(store), Arc::clone(trader), Arc::clone(&streams))));
+    if let Some(desk) = desk.clone() {
+        let stop = stopped.clone();
+        tasks.push(health::supervise(Arc::clone(&health), "策略预检", stopped.clone(), move || {
+            desk::supervise(Arc::clone(&desk), stop.clone())
         }));
     }
     let draining = trader.clone();
     let app = routes::router(
-        binance.clone(), store.clone(), notifier.clone(), trader.clone(), signals.clone(), dataset, radar, token, Arc::clone(&health),
+        binance.clone(), store.clone(), notifier.clone(), trader.clone(), signals.clone(), dataset, radar, desk, token, Arc::clone(&health),
         history.clone(),
     )?;
     if let Some(trader) = trader {
@@ -190,9 +193,9 @@ async fn run() -> store::Result<()> {
         }));
     }
     if let Some(store) = store.clone() {
-        let (binance, notifier, history, stop) = (Arc::clone(&binance), Arc::clone(&notifier), history.clone(), stopped.clone());
+        let (binance, notifier, history, streams, stop) = (Arc::clone(&binance), Arc::clone(&notifier), history.clone(), Arc::clone(&streams), stopped.clone());
         tasks.push(health::supervise(Arc::clone(&health), "异动监控", stopped.clone(), move || {
-            monitor::supervise(Arc::clone(&store), Arc::clone(&binance), Arc::clone(&notifier), history.clone(), stop.clone())
+            monitor::supervise(Arc::clone(&store), Arc::clone(&binance), Arc::clone(&notifier), history.clone(), Arc::clone(&streams), stop.clone())
         }));
     }
     writeln!(
@@ -251,4 +254,18 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exchange_error_kind;
+
+    #[test]
+    fn recognizes_ccxt_error_messages_only() {
+        assert_eq!(exchange_error_kind("[MarginModeAlreadySet] binanceusdm {\"code\":-4046}"), Some("MarginModeAlreadySet"));
+        assert_eq!(exchange_error_kind("[InvalidOrder] too small"), Some("InvalidOrder"));
+        assert_eq!(exchange_error_kind("index out of bounds"), None);
+        assert_eq!(exchange_error_kind("[] empty"), None);
+        assert_eq!(exchange_error_kind("[not an error] x"), None);
+    }
 }

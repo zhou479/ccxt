@@ -227,6 +227,21 @@ impl State {
         }
     }
 
+    /// 各合约在 `[from, to)` 之间每分钟的收盘价，存进本地历史库用。
+    pub(super) fn closes_between(&self, from: i64, to: i64) -> Vec<(String, i64, f64)> {
+        let mut rows = Vec::new();
+        for (symbol, series) in &self.series {
+            let mut minute = from.max(series.start);
+            while minute < to {
+                if let Some(close) = series.close_at(minute) {
+                    rows.push((symbol.clone(), minute, close));
+                }
+                minute += MINUTE;
+            }
+        }
+        rows
+    }
+
     /// 还没补齐历史的合约，成交额大的在前。
     pub(super) fn unseeded(&self) -> Vec<String> {
         let mut symbols: Vec<_> = self
@@ -247,12 +262,13 @@ impl State {
         *entry = merged.into_values().filter(|point| point.time >= now - OI_KEEP).collect();
     }
 
-    /// 这一轮要读持仓量的合约和每个读多少个点，成交额大的在前。
-    pub(super) fn oi_targets(&self, now: i64) -> Vec<(String, usize)> {
+    /// 这一轮要读持仓量的合约（24 小时成交额前 `top` 名）和每个读多少个点，成交额大的在前。
+    pub(super) fn oi_targets(&self, now: i64, top: usize) -> Vec<(String, usize)> {
         let mut symbols: Vec<_> = self.turnover.iter().filter(|(symbol, _)| self.tracked(symbol)).collect();
         symbols.sort_by(|left, right| right.1.total_cmp(left.1));
         symbols
             .into_iter()
+            .take(top)
             .map(|(symbol, _)| {
                 let points = self.open_interest.get(symbol);
                 let fresh = points.is_some_and(|points| {

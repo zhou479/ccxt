@@ -136,7 +136,11 @@ impl History {
             CREATE INDEX IF NOT EXISTS liquidation_symbol_time ON liquidation (symbol, time);
             CREATE TABLE IF NOT EXISTS stream_session (
                 id INTEGER PRIMARY KEY, start INTEGER NOT NULL, end INTEGER NOT NULL
-            );",
+            );
+            -- 实时雷达每分钟的收盘价（只留最近约 26 小时）：重启时先读这里，只向币安补缺的分钟。
+            CREATE TABLE IF NOT EXISTS radar_close (
+                symbol TEXT NOT NULL, minute INTEGER NOT NULL, close REAL NOT NULL, PRIMARY KEY (symbol, minute)
+            ) WITHOUT ROWID;",
         )?;
         let path = (path != Path::new(":memory:")).then(|| path.to_path_buf());
         Ok(Self { db: Mutex::new(db), status: Mutex::new(None), refreshing: std::sync::atomic::AtomicBool::new(false), path })
@@ -149,6 +153,34 @@ impl History {
 
     fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db.lock().map_err(|_| "history database lock poisoned".into())
+    }
+
+    /// 保存实时雷达的分钟收盘价（同一分钟以新的为准）。
+    pub fn save_radar_closes(&self, rows: &[(String, i64, f64)]) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        {
+            let mut insert = tx.prepare_cached("INSERT OR REPLACE INTO radar_close VALUES (?, ?, ?)")?;
+            for (symbol, minute, close) in rows {
+                insert.execute(params![symbol, minute, close])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 一个合约 `since` 之后的分钟收盘价，按时间从早到晚。
+    pub fn radar_closes(&self, symbol: &str, since: i64) -> Result<Vec<(i64, f64)>> {
+        let db = self.db()?;
+        let mut query = db.prepare_cached("SELECT minute, close FROM radar_close WHERE symbol = ? AND minute >= ? ORDER BY minute")?;
+        let rows = query.query_map(params![symbol, since], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// 删掉 `before` 之前的雷达收盘价。
+    pub fn prune_radar_closes(&self, before: i64) -> Result<()> {
+        self.db()?.execute("DELETE FROM radar_close WHERE minute < ?", [before])?;
+        Ok(())
     }
 
     /// The range already downloaded for a symbol, `[start, end)`.
@@ -505,7 +537,7 @@ mod tests {
         assert_eq!(history.candles(Kind::HourKlines, "BTCUSDT", 0, HOUR).unwrap(), vec![hour]);
         assert_eq!(history.bars("BTCUSDT", 0, 2 * MINUTE).unwrap().len(), 2);
         let listed = Contract { symbol: "OMGUSDT".into(), onboard: Some(1), delisted: Some(5), status: "SETTLING".into() };
-        history.save_contracts(&[listed.clone()]).unwrap();
+        history.save_contracts(std::slice::from_ref(&listed)).unwrap();
         assert_eq!(history.contracts().unwrap(), vec![listed]);
         history.save_points("BTCUSDT", Kind::OpenInterest, &[(0, 5.0), (300_000, 6.0)]).unwrap();
         assert_eq!(history.points("BTCUSDT", Kind::OpenInterest, 0, 300_000).unwrap().len(), 2);

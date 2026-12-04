@@ -49,6 +49,8 @@ const EXECUTION_RETRY_MS: i64 = 60_000;
 pub(crate) const HISTORY_LIMIT: i64 = 100;
 /// 每隔这么久和币安对一次账。
 const RECONCILE_INTERVAL_MS: i64 = 60_000;
+/// 后台预检时，双向持仓确认过后这么久之内不再查。用户发起的预览和下单每次都查。
+const HEDGE_CHECK_MS: i64 = 5 * 60_000;
 /// 总览页的账户资金和持仓缓存这么久，避免每次刷新都请求币安。
 const OVERVIEW_CACHE_MS: i64 = 10_000;
 /// 用户操作最多等后台检查这么久，还没轮到就回「正忙」，不排队。
@@ -102,6 +104,8 @@ pub struct Trader {
     execution_attempts: Mutex<HashMap<String, i64>>,
     /// 盈亏事后核对的尝试次数和上次时间。
     verify_attempts: Mutex<HashMap<String, (u32, i64)>>,
+    /// 最近一次确认双向持仓的账号版本和时间。后台预检在 [`HEDGE_CHECK_MS`] 内不重复查（这个接口权重 30）。
+    hedge_checked: Mutex<Option<(Uuid, i64)>>,
 }
 
 impl Trader {
@@ -125,6 +129,7 @@ impl Trader {
             balance: Mutex::new(None),
             execution_attempts: Mutex::new(HashMap::new()),
             verify_attempts: Mutex::new(HashMap::new()),
+            hedge_checked: Mutex::new(None),
         }
     }
 
@@ -203,6 +208,18 @@ impl Trader {
     }
 
     /// Account summary and recent trades for the page.
+    /// 当前模式（不读余额、不请求币安），给「策略」页签用。
+    pub async fn mode_summary(&self) -> Value {
+        let account = self.account.read().await;
+        json!({
+            "mode": account.settings.mode,
+            "enabled": account.settings.enabled(),
+            "accountRevision": account.revision.to_string(),
+            "maxNotional": account.settings.max_notional,
+            "maxLeverage": account.settings.max_leverage,
+        })
+    }
+
     pub async fn status(&self) -> Value {
         let trades: Vec<_> = self.store.recent_trades(HISTORY_LIMIT).unwrap_or_default()
             .into_iter().map(public_trade).collect();

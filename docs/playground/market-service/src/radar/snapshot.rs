@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// 一个合约在各窗口的异动：（合约, 24 小时成交额, 每个窗口的（涨跌幅, 强度））。
+type MoveRow<'a> = (&'a String, f64, Vec<Option<(f64, Option<f64>)>>);
+
 impl State {
     pub(super) fn snapshot(&self, now: i64, events: Vec<Value>, min_turnover: f64) -> Value {
         let mut eligible: Vec<(&String, f64)> = self
@@ -39,7 +42,7 @@ impl State {
         let middle = WINDOWS.iter().position(|minutes| *minutes == 15).unwrap_or(0);
         let mut movers: Vec<_> = moves.iter().filter(|(_, _, windows)| windows[middle].and_then(|(_, z)| z).is_some()).collect();
         movers.sort_by(|left, right| {
-            let z = |entry: &&(&String, f64, Vec<Option<(f64, Option<f64>)>>)| entry.2[middle].and_then(|(_, z)| z).unwrap_or(0.0).abs();
+            let z = |entry: &&MoveRow| entry.2[middle].and_then(|(_, z)| z).unwrap_or(0.0).abs();
             z(right).total_cmp(&z(left))
         });
         let movers: Vec<Value> = movers

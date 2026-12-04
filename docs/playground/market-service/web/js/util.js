@@ -105,3 +105,27 @@ export function sectionHead({ eyebrow, title, description, coral = false }) {
 export function emptyState(title, text) {
   return html`<div class="card empty"><strong>${title}</strong>${text}</div>`;
 }
+
+/**
+ * 把同一个币连续的告警合成一组：和这个币上一条告警相隔不超过 gapMs 就算连续。
+ * records 要按时间从新到旧传入；返回的组也是从新到旧，组里的告警同样从新到旧。
+ * 组的 id 取最早那条告警的 id，后面再来新告警时 id 不变，展开状态不会丢。
+ */
+export function groupAlerts(records, gapMs) {
+  const open = new Map();
+  const groups = [];
+  for (const record of records) {
+    const symbol = record.event.symbol;
+    const group = open.get(symbol);
+    const oldest = group?.records[group.records.length - 1];
+    if (group && oldest.event.time - record.event.time <= gapMs) {
+      group.records.push(record);
+      group.id = String(record.id);
+    } else {
+      const fresh = { symbol, id: String(record.id), records: [record] };
+      open.set(symbol, fresh);
+      groups.push(fresh);
+    }
+  }
+  return groups;
+}

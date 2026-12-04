@@ -65,30 +65,6 @@ pub(super) async fn monitor_delete(
         return error(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大。");
     }
     let body = body.map(|Json(value)| value).unwrap_or_default();
-    if let Some(watches) = body.get("autoOrderWatches") {
-        let Some(rows) = watches
-            .as_array()
-            .filter(|rows| {
-                !rows.is_empty()
-                    && rows.iter().all(|row| {
-                        text_within(&row["symbol"], 80)
-                            && text_within(&row["strategy"]["id"], 80)
-                            && valid_record_time(&row["time"])
-                    })
-            })
-            .cloned()
-        else {
-            return error(StatusCode::BAD_REQUEST, "请选择有效的自动下单任务记录。");
-        };
-        return store_response(
-            move || {
-                store.delete_watches(&rows)?;
-                store.status(now_ms())
-            },
-            "无法删除自动下单任务记录。",
-        )
-        .await;
-    }
     let Some(rows) = body
         .as_array()
         .filter(|rows| {

@@ -14,13 +14,8 @@ CREATE TABLE IF NOT EXISTS monitor_spike (id TEXT PRIMARY KEY, event TEXT NOT NU
 CREATE INDEX IF NOT EXISTS monitor_spike_time ON monitor_spike (time);
 CREATE TABLE IF NOT EXISTS monitor_deleted_spike (id TEXT PRIMARY KEY, symbol TEXT NOT NULL, time INTEGER NOT NULL, threshold REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS monitor_deleted_spike_identity ON monitor_deleted_spike (symbol, time, threshold);
-CREATE TABLE IF NOT EXISTS auto_order_signal (id TEXT PRIMARY KEY, signal TEXT NOT NULL);
+-- 异动监控的停止版本号：每停用一次 +1，停用前的监控进程再写不进告警（表名沿用旧名）。
 CREATE TABLE IF NOT EXISTS auto_order_strategy_stop (strategyId TEXT PRIMARY KEY, version INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS auto_order_request (
-    strategyId TEXT NOT NULL, symbol TEXT NOT NULL, id TEXT NOT NULL, side TEXT NOT NULL, amount REAL NOT NULL,
-    time INTEGER NOT NULL, PRIMARY KEY (strategyId, symbol, id)
-);
-CREATE INDEX IF NOT EXISTS auto_order_request_time ON auto_order_request (strategyId, time DESC);
 CREATE TABLE IF NOT EXISTS trade (
     id TEXT PRIMARY KEY, symbol TEXT NOT NULL, status TEXT NOT NULL, openedAt INTEGER NOT NULL, data TEXT NOT NULL
 );

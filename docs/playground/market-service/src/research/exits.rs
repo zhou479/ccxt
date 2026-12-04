@@ -157,7 +157,7 @@ fn trailing(entry: f64, sign: f64, start: i64, path: &[Bar], distance: f64) -> O
 pub(crate) fn outcome(entry: f64, sign: f64, start: i64, bars: &[Bar], sigma_hour: Option<f64>) -> Option<Value> {
     let deadline = start + FOLLOW_MINUTES * MINUTE;
     let path: Vec<Bar> = bars.iter().copied().filter(|bar| bar.time >= start - MINUTE && bar.time < deadline && bar.end > start).collect();
-    if !(entry > 0.0) || path.last()?.end < deadline {
+    if entry.is_nan() || entry <= 0.0 || path.last()?.end < deadline {
         return None;
     }
     let gain = |price: f64| sign * (price / entry - 1.0) * 100.0;

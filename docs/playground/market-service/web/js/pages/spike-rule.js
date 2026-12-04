@@ -5,7 +5,7 @@ import { $, latest } from "../core.js";
 import { html } from "../util.js";
 
 const WORKER = { connected: "运行中 · 行情已连接", connecting: "运行中 · 正在连接行情", idle: "空闲", offline: "监控进程离线" };
-const DINGTALK = { ready: "已配置", unconfigured: "还没配置", paused: "已暂停", invalid: "配置有误", "config-unavailable": "读不到配置" };
+const DINGTALK = { ready: "已配置", unconfigured: "还没配置", invalid: "配置有误" };
 const DEFAULT_RULE = { seconds: 30, up: null, down: -5, turnoverMultiple: 3 };
 
 const state = { monitor: null, dingTalk: null, dirty: false, busy: false, preview: null, previewError: "", timer: null };
@@ -175,7 +175,7 @@ export function mountRule(ctx, saved) {
     const current = savedRule();
     if (!current) return;
     if (!current.notify && state.dingTalk !== "ready") {
-      $("rule-message").innerHTML = '钉钉还没配置好，先到 <a href="#settings">「设置」页签</a> 填写 Webhook。';
+      $("rule-message").textContent = "钉钉还没配置好：在 .env 里填好 Webhook 后重启服务（「设置」页能看到状态）。";
       return;
     }
     void save(ctx, { ...current, notify: !current.notify }, current.notify ? "已关掉钉钉通知。" : "已打开钉钉通知。", false);

@@ -1,14 +1,15 @@
 //! 异动雷达：异动监控中心「只看不下单」的实时指标。
 //!
 //! 数据全部来自币安公开接口，不需要 API Key：
-//! - 全部合约的行情推送 `!miniTicker@arr`：按分钟汇总收盘价。启动时用 1 分钟K线补齐前 25 小时，
-//!   这样马上就能算出每个币自己的正常波动；
+//! - 全部合约的行情推送 `!miniTicker@arr`（和异动监控共用一条连接，见 streams.rs）：按分钟汇总收盘价，
+//!   每分钟存进本地历史库（`radar_close`，只留约 26 小时）。启动时先读本地，只向币安补缺的分钟；
+//!   本地不够（第一次运行、停了一天以上）才下载最近 25 小时的 1 分钟K线。这样马上就能算出每个币自己的正常波动；
 //! - 每分钟一次 `premiumIndex`：标记价、指数价、资金费率，算出基差；
 //! - 每 5 分钟一次 `fundingInfo`：资金费率结算周期，变化时记一条事件；
 //! - 每 10 分钟一次 `exchangeInfo`：新上线合约、下架排期，第一次看到时记一条事件；
-//! - 强平推送 `!forceOrder@arr`：保留最近 1 小时，统计 15 分钟强平金额。
+//! - 强平推送 `!forceOrder@arr`（和实时存档共用一条连接）：保留最近 1 小时，统计 15 分钟强平金额。
 //!   币安每个合约每秒只推最新一条强平，行情激烈时会少算；
-//! - 每 5 分钟一次 `openInterestHist`（和存档、研究用的是同一个接口）：全部合约的持仓量，
+//! - 每 5 分钟一次 `openInterestHist`（和存档、研究用的是同一个接口）：24 小时成交额前 [`OI_TOP`] 名合约的持仓量，
 //!   算横盘增仓和持仓量 × 价格四象限，规则在 detectors.rs，以后的回测共用。
 //!
 //! 数据始终收集正在交易的全部 USDT 加密永续合约；页面可以按 24 小时成交额缩小统计范围（默认全部）。
@@ -22,17 +23,18 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::watch;
-use tokio_tungstenite::tungstenite::Message;
 
-use crate::archive::{parse_liquidation, LIQUIDATION_STREAM};
+
 use crate::binance::{number, Binance, Endpoint, UpstreamError};
 use crate::research::detectors::{oi_change, price_range, quiet_surge, OiChange, OiPoint, Quadrant, OI_STEP, OI_WINDOW, QUIET_RANGE, SURGE_CHANGE, SURGE_Z};
-use crate::monitor::{connect_stream, next_market_frame, ticker_sample, MARKET_STREAM};
+use crate::monitor::ticker_sample;
+use crate::streams::{Event as StreamEvent, Streams};
 use crate::now_ms;
 use crate::research::return_sigma;
+use crate::history::History;
 use crate::store::Store;
 
 mod snapshot;
@@ -43,8 +45,6 @@ use state::*;
 fn round(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
-
-/// 合约列表里的 USDT 加密永续合约（包括待上线和正在下架的）。
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -57,9 +57,22 @@ const WINDOWS: [i64; 3] = [5, 15, 60];
 const KEEP_MINUTES: usize = 26 * 60;
 /// 启动或断线重连后，每个合约下载最近这么多根 1 分钟K线（币安单次最多 1500 根）。
 const SEED_BARS: usize = 1_500;
-/// 下载K线的请求间隔。1500 根一次的权重是 10，这个间隔约每分钟 600 权重，币安的限额是每分钟 2400。
-/// 全部合约（约 520 个）大约 9 分钟补齐。
-const SEED_GAP: Duration = Duration::from_millis(1_000);
+/// 下载K线的请求间隔，按这次下几根定：1500 根一次的权重是 10，隔 1 秒约每分钟 600 权重（币安的限额是每分钟 2400），
+/// 全部合约（约 520 个）大约 9 分钟补齐；只补缺的几十根时权重是 1，隔 0.15 秒，约 1 分半补齐。
+fn seed_gap(limit: usize) -> Duration {
+    match limit {
+        0..=100 => Duration::from_millis(150),
+        101..=500 => Duration::from_millis(300),
+        _ => Duration::from_millis(1_000),
+    }
+}
+/// 本地收盘价最早一根比需要的起点晚这么久以内，也算够用（σ 少算几分钟影响很小）。
+const SEED_SLACK: i64 = 10 * MINUTE;
+/// 本地的雷达收盘价保留这么久（24 小时波动率 + 最长窗口 + 余量）。
+const CLOSE_KEEP: i64 = 26 * HOUR;
+/// 持仓量只读 24 小时成交额前这么多名：全部约 520 个每 5 分钟要占掉这个接口每 IP 每 5 分钟 1000 次限额的一半多，
+/// 体检和存档也要用；成交额太小的币持仓量变化噪声大，用处也不大。
+const OI_TOP: usize = 200;
 /// 行情推送断开超过这么久，中间的分钟没法补，重新下载K线。
 const MAX_STREAM_GAP: i64 = 5 * MINUTE;
 const LIQUIDATION_KEEP: i64 = HOUR;
@@ -93,6 +106,8 @@ pub fn enabled() -> bool {
 pub struct Radar {
     binance: Arc<Binance>,
     store: Arc<Store>,
+    /// 本地历史库：存每分钟收盘价，重启时少下载。没有历史库时为 None（照旧整段下载）。
+    history: Option<Arc<History>>,
     state: Mutex<State>,
     /// 持仓量直接请求公开接口（不经过 ccxt 的共用连接），这样可以同时发几个。会使用 HTTPS_PROXY 等代理设置。
     client: reqwest::Client,
@@ -105,14 +120,14 @@ enum FetchError {
 }
 
 impl Radar {
-    pub fn new(binance: Arc<Binance>, store: Arc<Store>) -> Self {
+    pub fn new(binance: Arc<Binance>, store: Arc<Store>, history: Option<Arc<History>>) -> Self {
         let client = reqwest::Client::builder()
             .user_agent(crate::HTTP_USER_AGENT)
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
-        Self { binance, store, state: Mutex::default(), client }
+        Self { binance, store, history, state: Mutex::default(), client }
     }
 
     /// 读一个合约最近 `limit` 个 5 分钟持仓量。
@@ -154,14 +169,15 @@ impl Radar {
     }
 }
 
-pub async fn supervise(radar: Arc<Radar>, stop: watch::Receiver<bool>) {
+pub async fn supervise(radar: Arc<Radar>, streams: Arc<Streams>, stop: watch::Receiver<bool>) {
     tokio::join!(
-        tickers(&radar, stop.clone()),
-        liquidations(&radar, stop.clone()),
+        tickers(&radar, &streams, stop.clone()),
+        liquidations(&radar, &streams, stop.clone()),
         contracts(&radar, stop.clone()),
         premium(&radar, stop.clone()),
         funding_intervals(&radar, stop.clone()),
         open_interest(&radar, stop.clone()),
+        persist(&radar, stop.clone()),
         seed(&radar, stop),
     );
 }
@@ -178,65 +194,52 @@ fn retry_after(error: &UpstreamError, normal: Duration) -> Duration {
     if matches!(error, UpstreamError::RateLimit) { Duration::from_secs(120) } else { normal }
 }
 
-async fn tickers(radar: &Radar, mut stop: watch::Receiver<bool>) {
-    while !*stop.borrow() {
-        if let Ok(Ok(mut socket)) = tokio::time::timeout(Duration::from_secs(10), connect_stream(MARKET_STREAM)).await {
-            radar.with(|state| state.tickers.connected = true);
-            loop {
-                tokio::select! {
-                    frame = tokio::time::timeout(Duration::from_secs(15), next_market_frame(&mut socket)) => {
-                        let Ok(Some(rows)) = frame else { break };
-                        let now = now_ms();
-                        radar.with(|state| state.record_tickers(&rows, now));
-                    }
-                    _ = stop.changed() => break,
+async fn tickers(radar: &Radar, streams: &Streams, mut stop: watch::Receiver<bool>) {
+    let mut events = streams.tickers.subscribe();
+    loop {
+        tokio::select! {
+            event = events.next() => match event {
+                Some(StreamEvent::Frame(rows)) => {
+                    let now = now_ms();
+                    radar.with(|state| {
+                        state.tickers.connected = true;
+                        state.record_tickers(&rows, now);
+                    });
                 }
-            }
-            radar.with(|state| state.tickers.connected = false);
-        }
-        if !wait(&mut stop, Duration::from_secs(5)).await {
-            return;
+                Some(StreamEvent::Connected) => radar.with(|state| state.tickers.connected = true),
+                Some(StreamEvent::Gap) => radar.with(|state| state.tickers.connected = false),
+                None => return,
+            },
+            _ = stop.changed() => return,
         }
     }
 }
 
-async fn liquidations(radar: &Radar, mut stop: watch::Receiver<bool>) {
-    while !*stop.borrow() {
-        if let Ok(Ok(mut socket)) = tokio::time::timeout(Duration::from_secs(10), connect_stream(LIQUIDATION_STREAM)).await {
-            radar.with(|state| {
-                state.liquidation_source.connected = true;
-                state.liquidation_source.ok(now_ms());
-            });
-            loop {
-                tokio::select! {
-                    // 没有强平时币安也不推送，所以等待时间放宽到 5 分钟。
-                    frame = tokio::time::timeout(Duration::from_secs(300), socket.next()) => {
-                        let Ok(Some(Ok(frame))) = frame else { break };
-                        match frame {
-                            Message::Text(text) => {
-                                let now = now_ms();
-                                let orders: Vec<_> = parse_liquidation(&text).into_iter().collect();
-                                radar.with(|state| {
-                                    state.record_liquidations(orders, now);
-                                    state.liquidation_source.ok(now);
-                                });
-                            }
-                            Message::Ping(_) => {
-                                if socket.flush().await.is_err() {
-                                    break;
-                                }
-                            }
-                            Message::Close(_) => break,
-                            _ => {}
-                        }
-                    }
-                    _ = stop.changed() => break,
+async fn liquidations(radar: &Radar, streams: &Streams, mut stop: watch::Receiver<bool>) {
+    let mut events = streams.liquidations.subscribe();
+    let connected = |radar: &Radar| radar.with(|state| {
+        state.liquidation_source.connected = true;
+        state.liquidation_source.ok(now_ms());
+    });
+    if streams.liquidations.connected() {
+        connected(radar);
+    }
+    loop {
+        tokio::select! {
+            event = events.next() => match event {
+                Some(StreamEvent::Frame(order)) => {
+                    let now = now_ms();
+                    radar.with(|state| {
+                        state.liquidation_source.connected = true;
+                        state.record_liquidations(vec![order], now);
+                        state.liquidation_source.ok(now);
+                    });
                 }
-            }
-            radar.with(|state| state.liquidation_source.connected = false);
-        }
-        if !wait(&mut stop, Duration::from_secs(5)).await {
-            return;
+                Some(StreamEvent::Connected) => connected(radar),
+                Some(StreamEvent::Gap) => radar.with(|state| state.liquidation_source.connected = false),
+                None => return,
+            },
+            _ = stop.changed() => return,
         }
     }
 }
@@ -337,7 +340,7 @@ async fn open_interest(radar: &Radar, mut stop: watch::Receiver<bool>) {
         return;
     }
     loop {
-        let targets = radar.with(|state| state.oi_targets(now_ms()));
+        let targets = radar.with(|state| state.oi_targets(now_ms(), OI_TOP));
         let Some((mut read, mut failed)) = read_open_interest(radar, targets.clone(), &mut stop).await else {
             return;
         };
@@ -417,7 +420,27 @@ async fn read_open_interest(radar: &Radar, targets: Vec<(String, usize)>, stop: 
     Some((read, failed))
 }
 
-/// 给还没有历史的合约下载最近 25 小时的 1 分钟K线，成交额大的先下。
+/// 重启补历史的计划：本地最新一段连续的分钟收盘价够用时，只补它后面缺的分钟；不够就整段下载最近 [`SEED_BARS`] 根。
+/// 返回（用得上的本地收盘价，下载起点（`None` = 不带起点，下最近的），下载几根）。`current` 是当前这一分钟的开始时间。
+fn seed_plan(local: &[(i64, f64)], current: i64) -> (Vec<(i64, f64)>, Option<i64>, usize) {
+    let full = (Vec::new(), None, SEED_BARS);
+    let Some(last) = local.last() else { return full };
+    let mut start = local.len() - 1;
+    while start > 0 && local[start].0 - local[start - 1].0 == MINUTE {
+        start -= 1;
+    }
+    let run = &local[start..];
+    let need_from = current - SEED_BARS as i64 * MINUTE;
+    let from = last.0 + MINUTE;
+    // 补到当前这一分钟（含），根数不能超过一次能下的上限。
+    let missing = (current - from) / MINUTE + 1;
+    if run[0].0 > need_from + SEED_SLACK || from > current || missing > SEED_BARS as i64 {
+        return full;
+    }
+    (run.to_vec(), Some(from), missing as usize)
+}
+
+/// 给还没有历史的合约补齐最近 25 小时的 1 分钟收盘价，成交额大的先补。先读本地，只下载缺的部分。
 async fn seed(radar: &Radar, mut stop: watch::Receiver<bool>) {
     // 先等行情推送和合约列表到位，才知道有哪些合约。
     if !wait(&mut stop, Duration::from_secs(15)).await {
@@ -426,13 +449,27 @@ async fn seed(radar: &Radar, mut stop: watch::Receiver<bool>) {
     loop {
         let pending = radar.with(|state| state.unseeded());
         for symbol in pending {
-            let query = json!({"symbol": symbol, "interval": "1m", "limit": SEED_BARS});
+            let current = now_ms().div_euclid(MINUTE) * MINUTE;
+            let local = radar.history.as_ref()
+                .and_then(|history| history.radar_closes(&symbol, current - CLOSE_KEEP).ok())
+                .unwrap_or_default();
+            let (mut closes, from, limit) = seed_plan(&local, current);
+            let mut query = json!({"symbol": symbol, "interval": "1m", "limit": limit});
+            if let Some(from) = from {
+                query["startTime"] = json!(from);
+            }
             match radar.binance.get::<Vec<Vec<Value>>>(Endpoint::Klines, query).await {
                 Ok(rows) => {
-                    let closes: Vec<(i64, f64)> = rows
+                    let fetched: Vec<(i64, f64)> = rows
                         .iter()
                         .filter_map(|row| Some((row.first()?.as_i64()?, number(row.get(4)?).filter(|close| *close > 0.0)?)))
                         .collect();
+                    // 已经收盘的分钟也存进本地，下次重启接着用。
+                    if let Some(history) = &radar.history {
+                        let finished: Vec<_> = fetched.iter().filter(|(minute, _)| *minute < current).map(|&(minute, close)| (symbol.clone(), minute, close)).collect();
+                        let _ = history.save_radar_closes(&finished);
+                    }
+                    closes.extend(fetched);
                     radar.with(|state| {
                         if state.tracked(&symbol) {
                             state.series.entry(symbol).or_default().seed(&closes);
@@ -440,17 +477,41 @@ async fn seed(radar: &Radar, mut stop: watch::Receiver<bool>) {
                     });
                 }
                 Err(error) => {
-                    if !wait(&mut stop, retry_after(&error, SEED_GAP)).await {
+                    if !wait(&mut stop, retry_after(&error, seed_gap(SEED_BARS))).await {
                         return;
                     }
                 }
             }
-            if !wait(&mut stop, SEED_GAP).await {
+            if !wait(&mut stop, seed_gap(limit)).await {
                 return;
             }
         }
         if !wait(&mut stop, Duration::from_secs(20)).await {
             return;
+        }
+    }
+}
+
+/// 每分钟把刚收盘的几分钟收盘价存进本地历史库，每小时删掉 26 小时以前的。
+async fn persist(radar: &Radar, mut stop: watch::Receiver<bool>) {
+    let Some(history) = &radar.history else { return };
+    let mut next_prune = 0;
+    loop {
+        // 每分钟过 2 秒存一次，上一分钟的最后几帧已经到了。
+        let now = now_ms();
+        let pause = (now.div_euclid(MINUTE) + 1) * MINUTE + 2_000 - now;
+        if !wait(&mut stop, Duration::from_millis(pause as u64)).await {
+            return;
+        }
+        let current = now_ms().div_euclid(MINUTE) * MINUTE;
+        // 存最近 3 分钟（重复写同一分钟没关系），偶尔晚一次也不会漏。
+        let rows = radar.with(|state| state.closes_between(current - 3 * MINUTE, current));
+        if let Err(error) = history.save_radar_closes(&rows) {
+            eprintln!("异动雷达：保存分钟收盘价失败：{error}");
+        }
+        if current >= next_prune {
+            let _ = history.prune_radar_closes(current - CLOSE_KEEP);
+            next_prune = current + HOUR;
         }
     }
 }
@@ -610,8 +671,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows["OLDUSDT"].delisting(now));
         assert!(!rows["NEWUSDT"].delisting(now));
-        let mut state = State::default();
-        state.contracts = rows;
+        let state = State { contracts: rows, ..State::default() };
         let snapshot = state.snapshot(now, vec![], 0.0);
         assert_eq!(snapshot["delisting"][0]["symbol"], "OLDUSDT");
         assert_eq!(snapshot["listed"][0]["symbol"], "NEWUSDT");
@@ -645,9 +705,9 @@ mod tests {
         points.last_mut().unwrap().contracts = 1080.0;
         let now = last + 1;
         // 第一次要读 300 个点，读满以后每次只补几个。
-        assert_eq!(state.oi_targets(now), vec![("AUSDT".to_owned(), OI_SEED)]);
+        assert_eq!(state.oi_targets(now, OI_TOP), vec![("AUSDT".to_owned(), OI_SEED)]);
         state.record_open_interest("AUSDT", points, now);
-        assert_eq!(state.oi_targets(now), vec![("AUSDT".to_owned(), OI_TOP_UP)]);
+        assert_eq!(state.oi_targets(now, OI_TOP), vec![("AUSDT".to_owned(), OI_TOP_UP)]);
 
         let snapshot = state.snapshot(now, vec![], 0.0);
         let row = &snapshot["openInterest"]["rows"][0];
@@ -678,5 +738,41 @@ mod tests {
         assert!(!store.save_radar_event("delisting", "AUSDT", 5, 20, &detail).unwrap());
         let events = store.radar_events(0, 10).unwrap();
         assert_eq!(events, vec![json!({"kind": "delisting", "symbol": "AUSDT", "ref": 5, "time": 10, "detail": {"deliveryAt": 5}})]);
+    }
+
+    #[test]
+    fn restart_reads_local_closes_and_only_downloads_the_missing_minutes() {
+        let current = T0 + 2_000 * MINUTE;
+        let minutes = |from: i64, to: i64| (from..to).map(|minute| (T0 + minute * MINUTE, 100.0)).collect::<Vec<_>>();
+        // 本地有前 25 小时到 30 分钟前的连续收盘价：只补后面 31 根（含当前这一分钟）。
+        let local = minutes(2_000 - 1_500, 2_000 - 30);
+        let (kept, from, limit) = seed_plan(&local, current);
+        assert_eq!((kept.len(), from, limit), (1_470, Some(current - 30 * MINUTE), 31));
+        // 本地太短（第一次运行），或者中间断过一大段、最新一段不够 25 小时：整段下载。
+        assert_eq!(seed_plan(&minutes(1_990, 1_999), current), (vec![], None, SEED_BARS));
+        let mut broken = minutes(2_000 - 1_500, 1_000);
+        broken.extend(minutes(1_100, 1_999));
+        assert_eq!(seed_plan(&broken, current).1, None);
+        // 停了一天多：缺的超过一次能下的根数，整段下载。
+        assert_eq!(seed_plan(&minutes(0, 400), current).1, None);
+        assert_eq!(seed_plan(&[], current), (vec![], None, SEED_BARS));
+    }
+
+    #[test]
+    fn closes_are_saved_per_minute_and_open_interest_reads_only_the_top_contracts() {
+        let mut state = State::default();
+        state.series.insert("AUSDT".into(), seeded(5));
+        let rows = state.closes_between(T0 + 2 * MINUTE, T0 + 10 * MINUTE);
+        assert_eq!(rows, vec![("AUSDT".to_owned(), T0 + 2 * MINUTE, 100.0), ("AUSDT".to_owned(), T0 + 3 * MINUTE, 100.1), ("AUSDT".to_owned(), T0 + 4 * MINUTE, 100.0)]);
+        for (index, symbol) in ["AUSDT", "BUSDT", "CUSDT"].iter().enumerate() {
+            state.contracts.insert((*symbol).into(), contract(0));
+            state.turnover.insert((*symbol).into(), 1e6 * (index + 1) as f64);
+        }
+        let targets: Vec<_> = state.oi_targets(T0, 2).into_iter().map(|(symbol, _)| symbol).collect();
+        assert_eq!(targets, vec!["CUSDT", "BUSDT"]);
+        let history = History::open_memory().unwrap();
+        history.save_radar_closes(&rows).unwrap();
+        history.prune_radar_closes(T0 + 3 * MINUTE).unwrap();
+        assert_eq!(history.radar_closes("AUSDT", 0).unwrap(), vec![(T0 + 3 * MINUTE, 100.1), (T0 + 4 * MINUTE, 100.0)]);
     }
 }

@@ -29,9 +29,11 @@ const FILES: &[(&str, &str)] = files![
     "js/app.js",
     "js/pages/spikes.js",
     "js/pages/spike-rule.js",
+    "js/pages/strategy.js",
+    "js/pages/alerts.js",
     "js/pages/limits.js",
     "js/pages/positions.js",
-    "js/pages/review.js",
+    "js/pages/holders.js",
     "js/pages/settings.js",
 ];
 

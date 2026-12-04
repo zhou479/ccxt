@@ -2,14 +2,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_tungstenite::{
-    tungstenite::{protocol::WebSocketConfig, Message},
+    tungstenite::protocol::WebSocketConfig,
     MaybeTlsStream, WebSocketStream,
 };
 use uuid::Uuid;
@@ -20,17 +19,16 @@ use crate::history::History;
 use crate::notifications::{format_event, Notifier};
 use crate::now_ms;
 use crate::store::{Delivery, Result, Store};
-use crate::strategy::{
-    Detection, Move, PendingCheck, PriceWindow, Rule, Sample, Volume, MARKET_SPIKE_NAME,
-};
+use crate::streams::{Event as StreamEvent, Streams};
+use crate::strategy::{Detection, Move, PendingCheck, PriceWindow, Rule, Sample, Volume};
 
 const CHECK_LIMIT: usize = 100;
 const CHECK_CONCURRENCY: usize = 2;
 /// 同时进行的告警体检数（每次体检要等几秒强平存档落库）。
 const CONTEXT_CONCURRENCY: usize = 3;
 const MAX_QUEUE_AGE: i64 = 15_000;
-const MAX_WATCHES: usize = 20;
-const WATCH_DURATION: i64 = 3_600_000;
+/// 每隔这么久清理一次 30 天前的旧记录。
+const PRUNE_INTERVAL: i64 = 3_600_000;
 type SharedWindow = Arc<Mutex<PriceWindow>>;
 
 enum Feed {
@@ -62,34 +60,19 @@ struct Check {
     threshold: f64,
 }
 
-struct Watch {
-    signal_time: i64,
-    expires: i64,
-    after: i64,
-    quote: Option<(Sample, f64, f64)>,
-}
-
-impl Watch {
-    fn snapshot(&self, symbol: &str, status: &str) -> Value {
-        let quote = self.quote.map(|(sample, low, high)| json!({"time": sample.time, "price": sample.price, "low": low, "high": high}));
-        json!({"symbol": symbol, "strategy": {"id": "market-spike", "name": MARKET_SPIKE_NAME},
-            "time": self.signal_time, "status": status, "quote": quote})
-    }
-}
-
 struct Monitor {
     store: Arc<Store>,
     binance: Arc<Binance>,
     notifier: Arc<Notifier>,
     /// 读取告警前的强平记录；没有本地历史库时为 None。
     history: Option<Arc<History>>,
+    streams: Arc<Streams>,
     owner: String,
     rule: Rule,
     version: i64,
     windows: HashMap<String, SymbolState>,
     pending: VecDeque<Check>,
     checks: JoinSet<(Check, Volume)>,
-    watches: HashMap<String, Watch>,
     contexts: JoinSet<(String, Value)>,
     /// 等待体检的告警：告警 id 和告警内容。
     context_queue: VecDeque<(String, Value)>,
@@ -100,6 +83,7 @@ pub async fn supervise(
     binance: Arc<Binance>,
     notifier: Arc<Notifier>,
     history: Option<Arc<History>>,
+    streams: Arc<Streams>,
     mut stop: watch::Receiver<bool>,
 ) {
     while !*stop.borrow() {
@@ -109,12 +93,12 @@ pub async fn supervise(
             owner: Uuid::new_v4().to_string(),
             notifier: Arc::clone(&notifier),
             history: history.clone(),
+            streams: Arc::clone(&streams),
             rule: Rule::default(),
             version: 0,
             windows: HashMap::new(),
             pending: VecDeque::new(),
             checks: JoinSet::new(),
-            watches: HashMap::new(),
             contexts: JoinSet::new(),
             context_queue: VecDeque::new(),
         };
@@ -138,14 +122,12 @@ impl Monitor {
             return Ok(());
         }
         let result = async {
-            self.store.reset_watches(&self.owner)?;
             self.store.interrupt_spikes(&self.owner)?;
             self.event_loop(stop).await
         }
         .await;
         let cleanup = (|| {
             self.store.interrupt_spikes(&self.owner)?;
-            self.store.reset_watches(&self.owner)?;
             self.store.release(&self.owner)
         })();
         result.and(cleanup)
@@ -177,24 +159,16 @@ impl Monitor {
                         generation += 1;
                         self.clear_window().await?;
                         connected = false;
-                        if self.version != version || !rule.enabled { self.watches.clear(); }
                         self.rule = rule;
                         self.version = version;
                     }
                     if rule.enabled {
-                        if feed.is_none() { feed = Some(feeds.spawn(watch_tickers(tx.clone(), generation))); }
+                        if feed.is_none() { feed = Some(feeds.spawn(watch_tickers(Arc::clone(&self.streams), tx.clone(), generation))); }
                         if directories.is_empty() && now >= next_directory {
                             let binance = Arc::clone(&self.binance);
                             directories.spawn(async move { binance.directory(45_000).await });
                             next_directory = now + 60_000;
                         }
-                        for row in self.store.signals()? {
-                            if let (Some(id), Some(symbol), Some(time)) = (row["id"].as_str(), row["signal"]["symbol"].as_str(), row["signal"]["time"].as_i64()) {
-                                self.start_watch(symbol, time)?;
-                                self.store.finish_signal(id, &self.owner)?;
-                            }
-                        }
-                        self.expire_watches(now)?;
                         if rule.notify && deliveries.is_empty() {
                             if let Some(delivery) = self.store.claim_delivery(now)? {
                                 let notifier = Arc::clone(&self.notifier);
@@ -210,7 +184,7 @@ impl Monitor {
                     }
                     if now >= next_prune {
                         self.store.prune(now)?;
-                        next_prune = now + WATCH_DURATION;
+                        next_prune = now + PRUNE_INTERVAL;
                     }
                 }
                 frame = frames.recv() => match frame {
@@ -223,7 +197,6 @@ impl Monitor {
                         for (symbol, sample) in tickers {
                             if let Some(contract) = contracts.get(&symbol) {
                                 self.observe(contract, sample)?;
-                                self.quote_watch(&symbol, sample)?;
                             }
                         }
                     }
@@ -470,94 +443,10 @@ impl Monitor {
                 required,
                 Some(volume),
             )?;
-            self.start_watch(symbol, time)?;
-            self.store.finish_signal(&id, &self.owner)?;
             if self.context_queue.len() < CHECK_LIMIT {
                 self.context_queue.push_back((id, event));
             } else {
                 self.store.save_context(&id, &json!("queue-skipped"), now_ms())?;
-            }
-        }
-        Ok(())
-    }
-
-    fn start_watch(&mut self, symbol: &str, time: i64) -> Result<()> {
-        let now = now_ms();
-        let after = self
-            .windows
-            .get(symbol)
-            .map_or(time, |state| state.last_tick);
-        let watch = Watch {
-            signal_time: time,
-            expires: now + WATCH_DURATION,
-            after,
-            quote: None,
-        };
-        if let Some(current) = self.watches.get_mut(symbol) {
-            if current.signal_time >= time {
-                return Ok(());
-            }
-            current.signal_time = time;
-            current.expires = watch.expires;
-            return self.store.save_watch(
-                &current.snapshot(
-                    symbol,
-                    if current.quote.is_some() {
-                        "watching"
-                    } else {
-                        "starting"
-                    },
-                ),
-                &self.owner,
-                self.version,
-            );
-        }
-        if self.watches.len() >= MAX_WATCHES {
-            let mut failed = watch.snapshot(symbol, "failed");
-            failed["failure"] = json!("capacity");
-            return self.store.save_watch(&failed, &self.owner, self.version);
-        }
-        self.store.save_watch(
-            &watch.snapshot(symbol, "starting"),
-            &self.owner,
-            self.version,
-        )?;
-        self.watches.insert(symbol.to_owned(), watch);
-        Ok(())
-    }
-
-    fn quote_watch(&mut self, symbol: &str, sample: Sample) -> Result<()> {
-        let Some(watch) = self
-            .watches
-            .get_mut(symbol)
-            .filter(|watch| sample.time > watch.after)
-        else {
-            return Ok(());
-        };
-        let (_, low, high) = watch.quote.unwrap_or((sample, sample.price, sample.price));
-        watch.quote = Some((sample, low.min(sample.price), high.max(sample.price)));
-        watch.after = sample.time;
-        self.store.save_watch(
-            &watch.snapshot(symbol, "watching"),
-            &self.owner,
-            self.version,
-        )
-    }
-
-    fn expire_watches(&mut self, now: i64) -> Result<()> {
-        let expired: Vec<_> = self
-            .watches
-            .iter()
-            .filter(|(_, watch)| watch.expires <= now)
-            .map(|(symbol, _)| symbol.clone())
-            .collect();
-        for symbol in expired {
-            if let Some(watch) = self.watches.remove(&symbol) {
-                self.store.save_watch(
-                    &watch.snapshot(&symbol, "finished"),
-                    &self.owner,
-                    self.version,
-                )?;
             }
         }
         Ok(())
@@ -569,36 +458,22 @@ pub(crate) const MARKET_STREAM: &str = "wss://fstream.binance.com/market/ws/!min
 const MAX_MARKET_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) type MarketSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-async fn watch_tickers(tx: mpsc::Sender<(u64, Feed)>, generation: u64) {
-    loop {
-        // Read the original exchange frame. The generated Pro venue wrappers
-        // currently fail to dispatch this stream and can overflow the stack.
-        if let Ok(Ok(mut connection)) =
-            tokio::time::timeout(Duration::from_secs(10), connect_market_stream()).await
-        {
-            while let Ok(Some(tickers)) =
-                tokio::time::timeout(Duration::from_secs(15), next_market_frame(&mut connection))
-                    .await
-            {
+/// 从共享的行情推送收每秒的最新价，转给监控主循环。断线或处理不过来落下了数据时发 `Disconnected`，主循环清空价格窗口。
+async fn watch_tickers(streams: Arc<Streams>, tx: mpsc::Sender<(u64, Feed)>, generation: u64) {
+    let mut events = streams.tickers.subscribe();
+    while let Some(event) = events.next().await {
+        let feed = match event {
+            StreamEvent::Frame(tickers) => {
                 let now = now_ms();
-                let ticks = tickers
-                    .iter()
-                    .filter_map(|ticker| ticker_sample(ticker, now))
-                    .collect();
-                if tx.send((generation, Feed::Tickers(ticks))).await.is_err() {
-                    return;
-                }
+                Feed::Tickers(tickers.iter().filter_map(|ticker| ticker_sample(ticker, now)).collect())
             }
-        }
-        if tx.send((generation, Feed::Disconnected)).await.is_err() {
+            StreamEvent::Gap => Feed::Disconnected,
+            StreamEvent::Connected => continue,
+        };
+        if tx.send((generation, feed)).await.is_err() {
             return;
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
     }
-}
-
-async fn connect_market_stream() -> Result<MarketSocket> {
-    connect_stream(MARKET_STREAM).await
 }
 
 /// Connects to a Binance futures market stream on `MARKET_HOST`, through the HTTP proxy when one is set.
@@ -667,22 +542,6 @@ fn no_proxy_market_host() -> bool {
                         .is_some_and(|prefix| prefix.ends_with('.'))
             })
         })
-}
-
-pub(crate) async fn next_market_frame(socket: &mut MarketSocket) -> Option<Vec<Value>> {
-    while let Some(frame) = socket.next().await {
-        match frame.ok()? {
-            Message::Text(text) => {
-                if let Ok(ticks) = serde_json::from_str(&text) {
-                    return Some(ticks);
-                }
-            }
-            Message::Ping(_) => socket.flush().await.ok()?,
-            Message::Close(_) => return None,
-            _ => {}
-        }
-    }
-    None
 }
 
 pub(crate) fn ticker_sample(raw: &Value, now: i64) -> Option<(String, Sample)> {

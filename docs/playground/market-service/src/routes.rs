@@ -1,3 +1,6 @@
+// 接口里的参数解析函数用 `Result<_, Response>` 直接带回错误响应，Response 比较大但只在出错时构造，不值得装箱。
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use axum::extract::{rejection::JsonRejection, Query, Request, State};
@@ -18,11 +21,13 @@ use crate::store::Store;
 use crate::strategy::Rule;
 use crate::trading::Trader;
 
+mod desk;
 mod market;
 mod monitor;
 mod orders;
 mod research;
 
+use desk::*;
 use market::*;
 use monitor::*;
 use orders::*;
@@ -42,6 +47,7 @@ pub(crate) struct Service {
     signals: Option<Arc<crate::research::signals::Signals>>,
     dataset: Option<Arc<crate::research::dataset::Dataset>>,
     radar: Option<Arc<crate::radar::Radar>>,
+    desk: Option<Arc<crate::desk::Desk>>,
     /// 本机令牌（本机模式才有），下发页面时嵌进去。
     pub(crate) token: Option<Arc<str>>,
     health: Arc<crate::health::Health>,
@@ -57,6 +63,7 @@ pub fn router(
     signals: Option<Arc<crate::research::signals::Signals>>,
     dataset: Option<Arc<crate::research::dataset::Dataset>>,
     radar: Option<Arc<crate::radar::Radar>>,
+    desk: Option<Arc<crate::desk::Desk>>,
     token: Option<Arc<str>>,
     health: Arc<crate::health::Health>,
     history: Option<Arc<crate::history::History>>,
@@ -95,9 +102,10 @@ pub fn router(
         .route("/api/dataset/cancel", post(dataset_cancel))
         .route("/api/dataset/delete", post(dataset_delete))
         .route("/api/monitor/radar", get(radar_status))
-        .route("/api/review/signals", get(review_signals))
-        .route("/api/review/checkups", get(review_checkups))
-        .route("/api/review/costs", get(review_costs))
+        .route("/api/desk", get(desk_status))
+        .route("/api/desk/config", axum::routing::put(desk_config))
+        .route("/api/desk/preview", post(desk_preview))
+        .route("/api/desk/order", post(desk_submit))
         .route_layer(middleware::from_fn_with_state(token.clone(), require_local_token));
     Ok(Router::new()
         .route("/", get(crate::web::index))
@@ -118,6 +126,7 @@ pub fn router(
             signals,
             dataset,
             radar,
+            desk,
             token,
             health,
             history,
@@ -304,6 +313,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(token.clone()),
             Arc::new(crate::health::Health::default()),
             None,
@@ -338,10 +348,11 @@ mod tests {
             ("/api/trading/preview", Method::POST),
             ("/api/trading/limits", Method::PUT),
             ("/api/markets/background-monitor/preview", Method::POST),
-            ("/api/review/signals", Method::GET),
-            ("/api/review/checkups", Method::GET),
-            ("/api/review/costs", Method::GET),
             ("/api/monitor/radar", Method::GET),
+            ("/api/desk", Method::GET),
+            ("/api/desk/config", Method::PUT),
+            ("/api/desk/preview", Method::POST),
+            ("/api/desk/order", Method::POST),
             ("/api/trading/records", Method::GET),
             ("/api/trading/close/preview", Method::POST),
             ("/api/trading/close-all/preview", Method::GET),

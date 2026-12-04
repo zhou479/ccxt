@@ -41,12 +41,20 @@ export function setToken(value) {
   store.set("token", value || null);
 }
 
-/** 内容没变就不动页面。 */
+/**
+ * 内容没变就不动页面。重画会换掉里面的横向滚动表格（.table-wrap），先记住滚动位置、画完按顺序恢复，
+ * 不然定时刷新会把滚到右边的宽表格弹回最左边；节点自己是滚动容器时（策略页的侧边面板）也保留纵向位置。
+ */
 export function setHtmlIfChanged(node, fragment) {
   const text = toHtml(fragment);
-  if (node.__html !== text) {
-    node.innerHTML = text;
-    node.__html = text;
+  if (node.__html === text) return;
+  const scrolls = [...node.querySelectorAll(".table-wrap")].map((wrap) => wrap.scrollLeft);
+  const top = node.scrollTop;
+  node.innerHTML = text;
+  node.__html = text;
+  if (top) node.scrollTop = top;
+  if (scrolls.some(Boolean)) {
+    node.querySelectorAll(".table-wrap").forEach((wrap, index) => { if (scrolls[index]) wrap.scrollLeft = scrolls[index]; });
   }
 }
 
