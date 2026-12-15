@@ -1310,6 +1310,8 @@ dependencies = [
  "base64 0.22.1",
  "ccxt-pro",
  "chrono",
+ "crc32fast",
+ "flate2",
  "futures",
  "hmac",
  "num-bigint",

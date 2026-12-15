@@ -17,6 +17,8 @@ pub mod exits;
 pub mod fetcher;
 pub mod job;
 pub mod signals;
+pub mod tracking;
+pub mod vision;
 
 /// 保留 4 位小数。
 pub(crate) fn round(value: f64) -> f64 {

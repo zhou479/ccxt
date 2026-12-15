@@ -11,6 +11,8 @@ axum = "0.8"
 base64 = "0.22"
 ccxt-pro = { path = "../../../rust/ccxt-pro", default-features = false, features = ["binanceusdm"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures = "0.3"
 hmac = "0.12"
 num-bigint = "0.4"

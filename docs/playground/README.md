@@ -808,6 +808,13 @@ cargo run --manifest-path docs/playground/market-service/Cargo.toml -- report --
 
 报告包含三部分：① 异动信号与体检（Checkup）总分及六项指标的追单 / 反手净期望与可信度检验；② `radar_event`（横盘增仓、费率周期变化、新币上线、下架排期）事后 1h / 4h / 24h 走势；③ 模拟盘与实盘交易的开仓滑点、耗时及含 `FUNDING_FEE` 的事后核账偏差。
 
+**实验一（异动后 1~15 分钟追踪结构离线检验）**：通过 `research/vision.rs` 先从 `data.binance.vision` 按月度/日度 ZIP 归档高速下载最长 180 天的 1 分钟 K 线（仅最后 1~2 天走 REST 补齐），再由 `research/tracking.rs` 只读检验事先登记的 **T1（浅回撤 ≤38% + 缩量 <50% + 再突破）** 与 **T2（急涨未站稳前高 + 跌破拉升幅度 55% 反手做空，前高上方止损）** 及订单流（Taker 主动买卖占比 / CVD）拆分：
+
+```bash
+cargo run --manifest-path docs/playground/market-service/Cargo.toml -- fetch-1m --days 120 --top 100
+cargo run --manifest-path docs/playground/market-service/Cargo.toml -- tracking --window 5 --percent 3 --multiple 3
+```
+
 - `market-service/src/research/`：`fetcher.rs`（按节奏下载并缓存历史数据）、`dataset.rs`（小时级研究数据集）、
   `signals.rs`（分钟级异动扫描）、`detectors.rs`（雷达和回测共用的探测规则）、
   `exits.rs`（止损止盈和出场方式模拟）、`job.rs`（扫描、下载共用的任务状态：同一时间只跑一个，重启后显示为中断）。

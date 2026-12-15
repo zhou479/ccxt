@@ -26,7 +26,8 @@ const MIN_DAYS: i64 = 30;
 const MAX_DAYS: i64 = 1_095;
 /// 1 分钟K线和持仓量只下载成交额最靠前的这么多个合约。
 const MINUTE_TOP: usize = 100;
-const MINUTE_MAX_DAYS: i64 = 30;
+/// 1 分钟K线优先从币安公开数据仓库按月包下载，支持扩展到 180 天用于异动后追踪回测。
+const MINUTE_MAX_DAYS: i64 = 180;
 /// 币安的持仓量历史只保留约 30 天。
 const OPEN_INTEREST_DAYS: i64 = 29;
 /// 资金费率历史接口每个 IP 每 5 分钟约 500 次，请求间隔留在这个限制以下。
@@ -137,10 +138,7 @@ const STOPPED_MESSAGE: &str = "已取消更新。已下载的部分保留在本�
 
 impl Dataset {
     pub fn new(history: Arc<History>, stop: watch::Receiver<bool>) -> crate::store::Result<Self> {
-        let client = reqwest::Client::builder()
-            .user_agent(crate::HTTP_USER_AGENT)
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let client = super::vision::build_http_client()?;
         Ok(Self {
             fetch: Fetcher::new(history, stop, DATASET_GAP),
             client,
@@ -310,7 +308,10 @@ impl Dataset {
                 self.fetch.history().save_contracts(&contracts).map_err(|_| "无法保存合约列表。".to_owned())
             }
             DataKind::Minute | DataKind::OpenInterest => {
-                let symbols = self.top_contracts(MINUTE_TOP).await?;
+                let mut symbols = self.top_contracts(MINUTE_TOP).await?;
+                if kind == DataKind::Minute && !symbols.iter().any(|s| s == "BTCUSDT") {
+                    symbols.insert(0, "BTCUSDT".to_owned());
+                }
                 let total = symbols.len();
                 self.update(|state| state["total"] = json!(total)).await;
                 for (index, symbol) in symbols.iter().enumerate() {
@@ -318,7 +319,9 @@ impl Dataset {
                         return Err(reason);
                     }
                     let result = if kind == DataKind::Minute {
-                        self.fetch.cached_bars(symbol, from, now).await.map(|_| ())
+                        super::vision::backfill_minute_bars(&self.client, &self.fetch, symbol, from, now)
+                            .await
+                            .map(|_| ())
                     } else {
                         self.fetch.cached_points(symbol, Kind::OpenInterest, now - OPEN_INTEREST_DAYS * DAY, now).await.map(|_| ())
                     };
@@ -470,7 +473,8 @@ mod tests {
         assert!(serde_json::from_value::<PrepareParams>(json!({"days": 365})).is_err());
         assert!(PrepareParams { days: 730, kind: DataKind::Liquidation }.validate().unwrap_err().contains("自动记录"));
         assert!(PrepareParams { days: 30, kind: DataKind::Minute }.validate().is_ok());
-        assert!(PrepareParams { days: 60, kind: DataKind::Minute }.validate().is_err());
+        assert!(PrepareParams { days: 180, kind: DataKind::Minute }.validate().is_ok());
+        assert!(PrepareParams { days: 181, kind: DataKind::Minute }.validate().is_err());
         assert!(PrepareParams { days: 10, kind: DataKind::Hourly }.validate().is_err());
     }
 

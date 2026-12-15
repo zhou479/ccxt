@@ -42,13 +42,24 @@ fn main() -> store::Result<()> {
     if let Some(subcommand) = args.next() {
         return match subcommand.as_str() {
             "report" => report::run_cli(args),
+            "tracking" => research::tracking::run_cli(args),
+            "fetch-1m" => {
+                quiet_exchange_errors();
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(research::vision::run_fetch_1m_cli(args))
+            }
             "-h" | "--help" => {
                 println!(
-                    "用法：\n  playground-market-service              启动量化工作台服务\n  playground-market-service report ...   只读查询本地数据库输出离线复盘报告（详见 `report --help`）"
+                    "用法：\n  playground-market-service                 启动量化工作台服务\n  playground-market-service report ...      只读查询本地数据库输出离线复盘报告（详见 `report --help`）\n  playground-market-service fetch-1m ...    从币安公开数据仓库高速下载 120~180 天 1m K线（详见 `fetch-1m --help`）\n  playground-market-service tracking ...    离线检验异动后 1~15m 追踪假设 T1 / T2（详见 `tracking --help`）"
                 );
                 Ok(())
             }
-            other => Err(format!("不认识的子命令 `{other}`（支持 `report` 或不带参数启动服务）。").into()),
+            other => Err(format!(
+                "不认识的子命令 `{other}`（支持 `report`、`fetch-1m`、`tracking`，或不带参数启动服务）。"
+            )
+            .into()),
         };
     }
     let errors = config::validate(|key| std::env::var(key).ok());
