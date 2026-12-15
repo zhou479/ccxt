@@ -319,7 +319,7 @@ USDT 金额、杠杆、止损 %、止盈 %、最长持仓时间），交给
 可勾选单条记录，或跨页全选符合筛选条件的已结束记录后隐藏。更改筛选条件会清除勾选。
 进行中的记录不能隐藏。隐藏只是不显示，每日亏损和统计照样计入。
 下单记录按币安返回的实际成交数量和成交额显示开、平仓均价及净盈亏。
-两侧手续费分别按普通用户 Taker 费率 0.05% 估算，净盈亏不计资金费。
+两侧手续费在刚平仓时先按普通用户 Taker 费率 0.05% 估算；平仓 10 分钟后会按交易所成交记录与跨整点资金费流水（`FUNDING_FEE`）做一次事后核对，核对后的实际净盈亏自动同步到交易记录与每日亏损额度。
 止损止盈触发后按实际订单查询成交，缺少可核实成交数据时显示空值。
 
 币安密钥和钉钉机器人只在 `.env` 里配置（2026-12-03 起，页面上不再填写、不再保存密钥），改了要重启服务。
@@ -798,7 +798,15 @@ node scripts/start-rust-markets.mjs
 旧路径 `app/workbench/xxx`、`app/markets/xxx` 和只给它们用的 `lib/*.ts`（行情代理、信号统计、交易类型等）都已删除；
 `app/` 和 `lib/` 里剩下的是代码运行器（`app/page.tsx`、`components/`、`lib/runners/` 等）和 Rust 用到的币种数据（`lib/*.json`）。
 
-**研究框架**：`research/` 只记录毛收益，扣成本和「可信」判断在复盘分析时做（`review.rs` 随复盘页在 2026-12-04 删掉）。
+**研究框架与命令行复盘报告**：`research/` 只记录毛收益，扣成本和「可信」判断在离线复盘报告 `src/report.rs` 中完成（`review.rs` 随旧复盘页在 2026-12-04 删掉，改为只读命令行子命令，服务运行期间也可随时查询，不抢实例文件锁）：
+
+```bash
+cargo run --manifest-path docs/playground/market-service/Cargo.toml -- report
+cargo run --manifest-path docs/playground/market-service/Cargo.toml -- report --days 30 --plan 4
+cargo run --manifest-path docs/playground/market-service/Cargo.toml -- report --json
+```
+
+报告包含三部分：① 异动信号与体检（Checkup）总分及六项指标的追单 / 反手净期望与可信度检验；② `radar_event`（横盘增仓、费率周期变化、新币上线、下架排期）事后 1h / 4h / 24h 走势；③ 模拟盘与实盘交易的开仓滑点、耗时及含 `FUNDING_FEE` 的事后核账偏差。
 
 - `market-service/src/research/`：`fetcher.rs`（按节奏下载并缓存历史数据）、`dataset.rs`（小时级研究数据集）、
   `signals.rs`（分钟级异动扫描）、`detectors.rs`（雷达和回测共用的探测规则）、

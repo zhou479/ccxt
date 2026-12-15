@@ -42,6 +42,11 @@ use guard::Pause;
 pub use records::*;
 pub use settings::*;
 
+/// 对外暴露单笔已结束交易的净盈亏计算（优先采用交易所事后核账结果），供离线复盘报告复用。
+pub fn realized_pnl_of(trade: &Trade) -> f64 {
+    guard::realized_pnl(trade)
+}
+
 pub const LIVE_CONFIRMATION: &str = "YES_I_UNDERSTAND_REAL_MONEY";
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const BALANCE_CACHE_MS: i64 = 15_000;
@@ -49,8 +54,9 @@ const EXECUTION_RETRY_MS: i64 = 60_000;
 pub(crate) const HISTORY_LIMIT: i64 = 100;
 /// 每隔这么久和币安对一次账。
 const RECONCILE_INTERVAL_MS: i64 = 60_000;
-/// 后台预检时，双向持仓确认过后这么久之内不再查。用户发起的预览和下单每次都查。
+/// 后台预检时，双向持仓确认过后这么久之内不再查；用户预览后紧接着点下单在 [`SUBMIT_HEDGE_CACHE_MS`] 内也可复用。
 const HEDGE_CHECK_MS: i64 = 5 * 60_000;
+const SUBMIT_HEDGE_CACHE_MS: i64 = 60_000;
 /// 总览页的账户资金和持仓缓存这么久，避免每次刷新都请求币安。
 const OVERVIEW_CACHE_MS: i64 = 10_000;
 /// 用户操作最多等后台检查这么久，还没轮到就回「正忙」，不排队。
@@ -65,17 +71,37 @@ struct Account {
     exchange: Option<Mutex<BinanceusdmCore>>,
     revision: Uuid,
     fingerprint: Option<String>,
+    /// 当前账号已核实过的各合约（逐仓状态、杠杆倍数），切模式重建 `Account` 时自动清空。
+    symbol_setup: Mutex<HashMap<String, SymbolSetup>>,
 }
 
 impl Account {
     fn new(settings: Settings) -> Self {
         let exchange = settings.enabled().then(|| Mutex::new(trading_client(&settings)));
         let fingerprint = exchange.as_ref().map(|_| format!("{:x}", Sha256::digest(settings.api_key.as_bytes())));
-        Self { settings, exchange, revision: Uuid::new_v4(), fingerprint }
+        Self {
+            settings,
+            exchange,
+            revision: Uuid::new_v4(),
+            fingerprint,
+            symbol_setup: Mutex::new(HashMap::new()),
+        }
     }
 
     fn matches_key(&self, fingerprint: Option<&str>) -> bool {
         fingerprint.is_none_or(|value| self.fingerprint.as_deref() == Some(value))
+    }
+
+    async fn cached_setup(&self, symbol: &str) -> Option<SymbolSetup> {
+        self.symbol_setup.lock().await.get(symbol).copied()
+    }
+
+    async fn remember_setup(&self, symbol: &str, setup: SymbolSetup) {
+        self.symbol_setup.lock().await.insert(symbol.to_owned(), setup);
+    }
+
+    async fn clear_setup(&self, symbol: &str) {
+        self.symbol_setup.lock().await.remove(symbol);
     }
 }
 
@@ -935,5 +961,37 @@ mod tests {
         assert!(protective.average.is_none() && protective.execution.is_none());
         assert_eq!(order_id(&json!("9876543210987654321")).as_deref(), Some("9876543210987654321"));
         assert!(order_id(&json!("")).is_none());
+    }
+
+    #[tokio::test]
+    async fn symbol_setup_cache_skips_redundant_margin_and_leverage_calls() {
+        let raw = json!([
+            {"symbol": "BTCUSDT", "marginType": "CROSSED", "leverage": 20},
+            {"symbol": "SOLUSDT", "marginType": "ISOLATED", "leverage": "2"}
+        ]);
+        let sol = parse_symbol_setup(&raw, "SOLUSDT", 1_000).unwrap();
+        assert_eq!(sol, SymbolSetup { isolated: true, leverage: 2, verified_at: 1_000 });
+        let btc = parse_symbol_setup(&raw, "BTCUSDT", 1_000).unwrap();
+        assert_eq!(btc, SymbolSetup { isolated: false, leverage: 20, verified_at: 1_000 });
+        assert!(parse_symbol_setup(&raw, "ETHUSDT", 1_000).is_none());
+
+        // 缓存完全命中且在有效期内：切逐仓和改杠杆都可以跳过。
+        assert_eq!(setup_actions(Some(sol), true, 2, false, 1_000 + 30_000), (false, false));
+        // 已经是逐仓但杠杆要从 2 改成 5：只调用设杠杆，不重复调切逐仓。
+        assert_eq!(setup_actions(Some(sol), true, 5, false, 1_000 + 30_000), (false, true));
+        // 当前是全仓但策略要求逐仓（杠杆刚好匹配）：只调用切逐仓，不重复调设杠杆。
+        assert_eq!(setup_actions(Some(SymbolSetup { isolated: false, leverage: 2, verified_at: 1_000 }), true, 2, false, 2_000), (true, false));
+        // 另一方向有持仓/挂单（共用杠杆）：强制现查核对杠杆。
+        assert_eq!(setup_actions(Some(sol), true, 2, true, 2_000), (false, true));
+        // 超过 10 分钟 TTL：缓存失效，重新确认逐仓与杠杆。
+        assert_eq!(setup_actions(Some(sol), true, 2, false, 1_000 + SYMBOL_SETUP_TTL_MS), (true, true));
+
+        // 账号维度的缓存读写与失效清理。
+        let account = Account::new(settings(&[]));
+        assert!(account.cached_setup("SOLUSDT").await.is_none());
+        account.remember_setup("SOLUSDT", sol).await;
+        assert_eq!(account.cached_setup("SOLUSDT").await, Some(sol));
+        account.clear_setup("SOLUSDT").await;
+        assert!(account.cached_setup("SOLUSDT").await.is_none());
     }
 }

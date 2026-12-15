@@ -170,9 +170,9 @@ function detailRow(trade) {
         ${report ? html`<div class="kv"><span>执行报告</span><strong>最优价 ${fixed(report.bestPrice, 8)} · 预估 ${fixed(report.expectedPrice, 8)} · 成交 ${fixed(report.fillPrice, 8)}</strong></div>
           <div class="kv"><span>滑点（比最优价 / 比预估）</span><strong>${percent(report.slippageVsBestPercent, 3)} / ${percent(report.slippageVsExpectedPercent, 3)}</strong></div>
           <div class="kv"><span>耗时（报价到成交 / 到挂好止损）</span><strong>${report.quoteToFillMs} / ${report.totalMs} 毫秒</strong></div>` : ""}
-        ${verification?.net !== undefined ? html`<div class="kv"><span>盈亏核对</span><strong>实际 ${signed(verification.net, 2)}（估算 ${signed(verification.estimated, 2)}，手续费 ${fixed(verification.fees, 3)}）</strong></div>`
+        ${verification?.net !== undefined ? html`<div class="kv"><span>盈亏核对</span><strong>实际 ${signed(verification.net, 2)}（估算 ${signed(verification.estimated, 2)}，手续费 ${fixed(verification.fees, 3)}${verification.funding ? `，资金费 ${signed(verification.funding, 3)}` : ""}）</strong></div>`
           : verification?.failed ? html`<div class="kv"><span>盈亏核对</span><strong>核不出：${verification.failed}</strong></div>`
-          : trade.status === "closed" ? html`<p class="muted">平仓 10 分钟后会按交易所成交记录核对一次盈亏。</p>` : ""}
+          : trade.status === "closed" ? html`<p class="muted">平仓 10 分钟后会按交易所成交与资金费记录核对一次盈亏。</p>` : ""}
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>订单</th><th>方向</th><th class="num">数量</th><th class="num">限价 / 触发价</th><th class="num">成交均价</th><th>状态</th></tr></thead>
@@ -226,7 +226,7 @@ function recordsView() {
       <button type="button" class="btn small" data-page="${records.page - 1}" ${records.page <= 1 ? "disabled" : ""}>上一页</button>
       <span class="muted">第 ${records.page} / ${records.pages} 页</span>
       <button type="button" class="btn small" data-page="${records.page + 1}" ${records.page >= records.pages ? "disabled" : ""}>下一页</button></div>` : ""}
-    <p class="muted">隐藏只是不显示，每日亏损上限和熔断照样算进去；净盈亏扣手续费、不含资金费。</p>
+    <p class="muted">隐藏只是不显示，每日亏损上限和熔断照样算进去；刚平仓先按估算扣手续费，10 分钟核对后计入实际手续费与资金费。</p>
   </div>`;
 }
 

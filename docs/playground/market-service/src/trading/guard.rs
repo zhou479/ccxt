@@ -66,10 +66,32 @@ pub fn realized_pnl(trade: &Trade) -> f64 {
     estimated_pnl(trade)
 }
 
-/// 按交易所成交记录核对一笔已平仓的交易：只认这笔的持仓方向、开平仓时间段内的成交，
-/// 开仓、平仓数量都要和记录对上（误差 0.1%），手续费必须是 USDT。对不上就不猜，返回原因。
-/// 资金费不在成交记录里，不计入。
+/// 判断 `[start_ms, end_ms]` 持仓区间是否跨过了至少一个整点（UTC 小时边界，所有币安资金费结算均发生在整点）。
+pub fn crosses_funding_hour(start_ms: i64, end_ms: i64) -> bool {
+    if end_ms < start_ms {
+        return false;
+    }
+    let first_hour = (start_ms + HOUR - 1).div_euclid(HOUR) * HOUR;
+    first_hour <= end_ms
+}
+
+/// 按交易所成交记录核对一笔已平仓的交易（不跨整点或无资金费流水时的便捷入口）。
+#[cfg(test)]
 pub fn verify_fills(trade: &Trade, fills: &[Value], now: i64) -> Result<Value, String> {
+    verify_fills_with_funding(trade, fills, &[], false, now)
+}
+
+/// 按交易所成交记录 + 资金费流水（`FUNDING_FEE`）核对一笔已平仓交易：
+/// - 只认这笔的持仓方向、开平仓时间段内的成交，开平仓数量都要和记录对上（误差 0.1%），手续费与资金费必须是 USDT；
+/// - 资金费按实际开平仓成交跨越的整点匹配（允许结算入账时间戳有 ±60 秒抖动）；
+/// - 币安 `FUNDING_FEE` 流水不区分多空方向：若同一合约在该结算整点同时存在另一笔重叠持仓，则拒绝猜测并报明原因。
+pub fn verify_fills_with_funding(
+    trade: &Trade,
+    fills: &[Value],
+    incomes: &[Value],
+    has_overlapping_trade: bool,
+    now: i64,
+) -> Result<Value, String> {
     let position_side = if trade.hedged { trade.side.position_side() } else { "BOTH" };
     let closed = trade.closed_at.ok_or("交易还没结束")?;
     let ours: Vec<&Value> = fills.iter().filter(|fill| {
@@ -82,9 +104,22 @@ pub fn verify_fills(trade: &Trade, fills: &[Value], now: i64) -> Result<Value, S
     }
     let entry_side = trade.side.entry().to_ascii_uppercase();
     let (mut entry, mut exit, mut gross, mut fees) = (0.0, 0.0, 0.0, 0.0);
+    let mut first_entry_time: Option<i64> = None;
+    let mut last_exit_time: Option<i64> = None;
     for fill in &ours {
         let quantity = number(&fill["qty"]).unwrap_or(0.0);
-        if fill["side"].as_str() == Some(entry_side.as_str()) { entry += quantity } else { exit += quantity }
+        let time = fill["time"].as_i64();
+        if fill["side"].as_str() == Some(entry_side.as_str()) {
+            entry += quantity;
+            if let Some(t) = time {
+                first_entry_time = Some(first_entry_time.map_or(t, |prev| prev.min(t)));
+            }
+        } else {
+            exit += quantity;
+            if let Some(t) = time {
+                last_exit_time = Some(last_exit_time.map_or(t, |prev| prev.max(t)));
+            }
+        }
         gross += number(&fill["realizedPnl"]).unwrap_or(0.0);
         fees += number(&fill["commission"]).unwrap_or(0.0);
     }
@@ -92,11 +127,45 @@ pub fn verify_fills(trade: &Trade, fills: &[Value], now: i64) -> Result<Value, S
     if entry <= 0.0 || !close_enough(entry, exit) || !close_enough(entry, trade.amount) {
         return Err(format!("成交数量对不上（开仓 {entry}、平仓 {exit}、记录 {}）", trade.amount));
     }
-    let net = gross - fees;
+
+    let held_from = first_entry_time.unwrap_or(trade.opened_at);
+    let held_to = last_exit_time.unwrap_or(closed).max(held_from);
+    let opposite_fills = fills.iter().any(|fill| {
+        fill["symbol"] == trade.symbol.as_str()
+            && fill["positionSide"].as_str().unwrap_or("BOTH") != position_side
+            && fill["time"].as_i64().is_some_and(|time| time >= held_from - 5_000 && time <= held_to + 5_000)
+    });
+
+    let mut funding = 0.0;
+    let mut funding_count = 0usize;
+    for row in incomes {
+        if row["symbol"].as_str() != Some(trade.symbol.as_str()) {
+            continue;
+        }
+        if row["incomeType"].as_str().is_some_and(|kind| kind != "FUNDING_FEE") {
+            continue;
+        }
+        let Some(time) = row["time"].as_i64() else { continue };
+        let settlement_hour = (time + 30 * 60_000).div_euclid(HOUR) * HOUR;
+        if (time - settlement_hour).abs() > 60_000 || settlement_hour < held_from || settlement_hour > held_to {
+            continue;
+        }
+        if row["asset"].as_str().is_some_and(|asset| asset != "USDT") {
+            return Err("资金费不是 USDT 计的，算不准".into());
+        }
+        if has_overlapping_trade || opposite_fills {
+            return Err("同一合约在资金费结算时刻存在重叠持仓，无法精确拆分单笔资金费".into());
+        }
+        funding += number(&row["income"]).unwrap_or(0.0);
+        funding_count += 1;
+    }
+
+    let net = gross - fees + funding;
     let estimated = estimated_pnl(trade);
     let round = |value: f64| (value * 10_000.0).round() / 10_000.0;
     Ok(json!({
         "at": now, "net": round(net), "gross": round(gross), "fees": round(fees),
+        "funding": round(funding), "fundingCount": funding_count,
         "estimated": round(estimated), "diff": round(net - estimated), "fills": ours.len(),
     }))
 }
@@ -470,6 +539,50 @@ mod tests {
         let mut bnb = fills.clone();
         bnb[0]["commissionAsset"] = json!("BNB");
         assert!(verify_fills(&closed, &bnb, 9).unwrap_err().contains("BNB"));
+    }
+
+    #[test]
+    fn funding_fees_are_included_when_trade_crosses_settlement_hour() {
+        assert!(!crosses_funding_hour(10 * 60_000, 50 * 60_000));
+        assert!(crosses_funding_hour(50 * 60_000, 70 * 60_000));
+        assert!(crosses_funding_hour(HOUR, HOUR + 1_000));
+
+        // 持仓从 00:50 到 01:10，跨过 01:00 整点结算；02:00 的资金费不在持仓期内，不应计入。
+        let t_open = 50 * 60_000;
+        let t_close = 70 * 60_000;
+        let closed = trade(json!({
+            "amount": 2.0,
+            "openedAt": t_open,
+            "closedAt": t_close,
+            "orders": [order("entry", 2.0, 200.0), order("exit", 2.0, 202.0)]
+        }));
+        let fills = vec![
+            json!({"symbol": "BTCUSDT", "positionSide": "LONG", "side": "BUY", "qty": "2", "realizedPnl": "0", "commission": "0.1", "commissionAsset": "USDT", "time": t_open + 500}),
+            json!({"symbol": "BTCUSDT", "positionSide": "LONG", "side": "SELL", "qty": "2", "realizedPnl": "2", "commission": "0.101", "commissionAsset": "USDT", "time": t_close - 500}),
+        ];
+        let incomes = vec![
+            // 01:00 结算（入账晚了 1.2 秒），付了 0.45 USDT 资金费。
+            json!({"symbol": "BTCUSDT", "incomeType": "FUNDING_FEE", "income": "-0.45", "asset": "USDT", "time": HOUR + 1_200}),
+            // 02:00 结算（平仓之后），忽略。
+            json!({"symbol": "BTCUSDT", "incomeType": "FUNDING_FEE", "income": "-0.90", "asset": "USDT", "time": 2 * HOUR}),
+            // 其他币种，忽略。
+            json!({"symbol": "ETHUSDT", "incomeType": "FUNDING_FEE", "income": "-0.30", "asset": "USDT", "time": HOUR}),
+        ];
+        let verification = verify_fills_with_funding(&closed, &fills, &incomes, false, 99).unwrap();
+        assert_eq!(verification["gross"], 2.0);
+        assert_eq!(verification["fees"], 0.201);
+        assert_eq!(verification["funding"], -0.45);
+        assert_eq!(verification["fundingCount"], 1);
+        assert_eq!(verification["net"], 1.349);
+
+        let mut verified = closed.clone();
+        verified.verification = Some(verification);
+        // 核对完成后，realized_pnl 与每日亏损限额自动包含资金费损益。
+        assert!((realized_pnl(&verified) - 1.349).abs() < 1e-9);
+
+        // 若同一合约在该结算整点存在重叠持仓，拒绝猜测单边资金费。
+        let overlap_err = verify_fills_with_funding(&closed, &fills, &incomes, true, 99).unwrap_err();
+        assert!(overlap_err.contains("重叠持仓"));
     }
 
     #[test]

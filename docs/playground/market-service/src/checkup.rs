@@ -27,7 +27,7 @@ pub struct Facts {
     pub volume_multiple: Option<f64>,
     /// 告警窗口的成交额（USDT）。
     pub window_turnover: Option<f64>,
-    /// 告警前 15 分钟持仓金额的变化（%）。
+    /// 告警前 15 分钟合约持仓量（币数，不含价格涨跌影响）的变化（%）。
     pub open_interest_change: Option<f64>,
     /// 告警前 5 分钟空单被强平（BUY）和多单被强平（SELL）的金额（USDT）；强平存档没在运行时为 `None`。
     pub liquidations: Option<(f64, f64)>,
@@ -92,13 +92,15 @@ pub async fn gather(binance: &Binance, history: Option<Arc<History>>, event: &Va
     }
 }
 
-/// 最早一个点到最新一个点的持仓金额变化（%），要 4 个 5 分钟数据点（15 分钟）。
+/// 最早一个点到最新一个点的合约持仓量变化（%），要 4 个 5 分钟数据点（15 分钟）。
+/// 用 `sumOpenInterest`（持仓币数）而不是 `sumOpenInterestValue`（美元名义额 = 持仓量 × 价格），
+/// 避免异动本身的价格暴涨暴跌把减仓误判成增仓。
 fn open_interest_change(rows: &[Value]) -> Option<f64> {
     if rows.len() < 4 {
         return None;
     }
-    let first = number(&rows.first()?["sumOpenInterestValue"])?;
-    let last = number(&rows.last()?["sumOpenInterestValue"])?;
+    let first = number(&rows.first()?["sumOpenInterest"])?;
+    let last = number(&rows.last()?["sumOpenInterest"])?;
     (first > 0.0).then(|| (last / first - 1.0) * 100.0)
 }
 
@@ -314,9 +316,34 @@ mod tests {
 
     #[test]
     fn open_interest_and_btc_moves_come_from_binance_rows() {
-        let points: Vec<Value> = [100.0, 101.0, 102.0, 103.0].iter().map(|value| json!({"sumOpenInterestValue": value.to_string()})).collect();
+        let points: Vec<Value> = [100.0, 101.0, 102.0, 103.0]
+            .iter()
+            .map(|value| json!({"sumOpenInterest": value.to_string(), "sumOpenInterestValue": "999"}))
+            .collect();
         assert!((open_interest_change(&points).unwrap() - 3.0).abs() < 1e-9);
         assert_eq!(open_interest_change(&points[..3]), None);
+        // 暴涨 +5% 但持仓币数减少 -2%：名义美元额涨了 +2.9%，但真实持仓是减仓，不能误判成加分。
+        let squeeze = vec![
+            json!({"sumOpenInterest": "1000", "sumOpenInterestValue": "100000"}),
+            json!({"sumOpenInterest": "995", "sumOpenInterestValue": "101000"}),
+            json!({"sumOpenInterest": "988", "sumOpenInterestValue": "102000"}),
+            json!({"sumOpenInterest": "980", "sumOpenInterestValue": "102900"}),
+        ];
+        let change = open_interest_change(&squeeze).unwrap();
+        assert!((change + 2.0).abs() < 1e-9);
+        let assessed = assess(&Facts { open_interest_change: Some(change), ..Facts::default() }, true);
+        assert_eq!(assessed[1].tone, Tone::Minus);
+        // 急跌 -5% 但持仓币数增加 +3%：名义美元额跌了 -2.15%，但确实有新空头进场，应判加分。
+        let short_build = vec![
+            json!({"sumOpenInterest": "1000", "sumOpenInterestValue": "100000"}),
+            json!({"sumOpenInterest": "1010", "sumOpenInterestValue": "99000"}),
+            json!({"sumOpenInterest": "1020", "sumOpenInterestValue": "98200"}),
+            json!({"sumOpenInterest": "1030", "sumOpenInterestValue": "97850"}),
+        ];
+        let drop_change = open_interest_change(&short_build).unwrap();
+        assert!((drop_change - 3.0).abs() < 1e-9);
+        let drop_assessed = assess(&Facts { open_interest_change: Some(drop_change), ..Facts::default() }, false);
+        assert_eq!(drop_assessed[1].tone, Tone::Plus);
         let bars = vec![json!([0, "100", "0", "0", "100.5"]), json!([60_000, "100.5", "0", "0", "101"])];
         assert!((kline_change(&bars).unwrap() - 1.0).abs() < 1e-9);
         assert_eq!(amount(2.5e8), "2.5 亿");

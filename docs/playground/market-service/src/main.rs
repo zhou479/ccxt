@@ -10,8 +10,9 @@ mod history;
 mod holders;
 mod markets;
 mod monitor;
-mod radar;
 mod notifications;
+mod radar;
+mod report;
 mod research;
 mod routes;
 mod store;
@@ -37,6 +38,19 @@ const DEFAULT_BIND: &str = "127.0.0.1:3000";
 fn main() -> store::Result<()> {
     // 读 .env、校验设置都在启动任何线程之前做完。
     let loaded = config::load_env_files();
+    let mut args = std::env::args().skip(1);
+    if let Some(subcommand) = args.next() {
+        return match subcommand.as_str() {
+            "report" => report::run_cli(args),
+            "-h" | "--help" => {
+                println!(
+                    "用法：\n  playground-market-service              启动量化工作台服务\n  playground-market-service report ...   只读查询本地数据库输出离线复盘报告（详见 `report --help`）"
+                );
+                Ok(())
+            }
+            other => Err(format!("不认识的子命令 `{other}`（支持 `report` 或不带参数启动服务）。").into()),
+        };
+    }
     let errors = config::validate(|key| std::env::var(key).ok());
     if !errors.is_empty() {
         for error in &errors {

@@ -49,14 +49,48 @@ impl Trader {
         let Plan { unified, tick, shared_leverage, amount, expected_price, .. } = plan;
 
         let mut core = exchange.lock().await;
-        if settings.isolated_margin {
-            set_isolated_margin(&mut core, &intent.symbol).await?;
+        let cached = account.cached_setup(&intent.symbol).await;
+        let (need_isolated, need_leverage) = setup_actions(
+            cached,
+            settings.isolated_margin,
+            intent.leverage,
+            shared_leverage,
+            now_ms(),
+        );
+        if need_isolated {
+            if let Err(error) = set_isolated_margin(&mut core, &intent.symbol).await {
+                account.clear_setup(&intent.symbol).await;
+                return Err(error);
+            }
         }
-        set_entry_leverage(&mut core, &intent, shared_leverage).await?;
+        if need_leverage {
+            if let Err(error) = set_entry_leverage(&mut core, &intent, shared_leverage).await {
+                account.clear_setup(&intent.symbol).await;
+                return Err(error);
+            }
+        }
+        let isolated_now = if settings.isolated_margin {
+            true
+        } else {
+            cached.is_some_and(|setup| setup.isolated)
+        };
+        account
+            .remember_setup(
+                &intent.symbol,
+                SymbolSetup {
+                    isolated: isolated_now,
+                    leverage: intent.leverage,
+                    verified_at: now_ms(),
+                },
+            )
+            .await;
 
-        // 杠杆设好之后再拉一次报价定限价，离发单越近越准。
-        let quote = book_quote(&mut core, &intent.symbol).await?;
-        let quoted_at = now_ms();
+        // 刚改过逐仓/杠杆，或 prepare 里的盘口已超过 500ms 时再拉一次买一卖一；缓存全命中时直接复用新鲜报价，省一次往返。
+        let (quote, quoted_at) = if !need_isolated && !need_leverage && now_ms() - plan.quoted_at < FRESH_PLAN_QUOTE_MS {
+            (plan.quote, plan.quoted_at)
+        } else {
+            (book_quote(&mut core, &intent.symbol).await?, now_ms())
+        };
         let buy = intent.side.entry() == "buy";
         let reference = if buy { quote.ask } else { quote.bid };
         let limit = protected_price(buy, quote, settings.max_slippage_percent, tick);
@@ -131,6 +165,11 @@ impl Trader {
                 self.resolve_entry(&mut core, &mut trade).await
             }
             Err(failure) => {
+                // 被交易所明确拒单（如保证金或持仓模式外部被改）时清掉该合约的设置缓存，下次重试强制重新对齐。
+                account.clear_setup(&intent.symbol).await;
+                if failure.message.contains("-4061") {
+                    *self.hedge_checked.lock().await = None;
+                }
                 self.update_entry(&mut trade, |order| {
                     order.status = "failed".into();
                     order.error = Some(failure.message.clone());
@@ -229,12 +268,25 @@ impl Trader {
         let mut core = exchange.lock().await;
         let market = ensure_market(&mut core, &unified).await?;
         let tick = price_tick(&market).ok_or_else(|| format!("无法读取 {unified} 的价格精度。"))?;
-        // 用户发起的（reconcile = true）每次都确认双向持仓；后台预检 5 分钟内确认过就不再查。
-        let hedge_fresh = !reconcile && self.hedge_checked.lock().await
-            .is_some_and(|(revision, at)| revision == account.revision && now_ms() - at < HEDGE_CHECK_MS);
+        // 后台预检 5 分钟内确认过双向持仓就不再查；用户刚点完预览马上点下单（60 秒内）也复用，省一次权重 30 的往返。
+        let hedge_ttl = if reconcile { SUBMIT_HEDGE_CACHE_MS } else { HEDGE_CHECK_MS };
+        let hedge_fresh = self.hedge_checked.lock().await
+            .is_some_and(|(revision, at)| revision == account.revision && now_ms() - at < hedge_ttl);
         if !hedge_fresh {
             require_hedge_mode(&mut core).await?;
             *self.hedge_checked.lock().await = Some((account.revision, now_ms()));
+        }
+        // 后台预检顺手只读预热合约当前的逐仓与杠杆配置，真正点下单时若已匹配即可零往返直发订单。
+        if !reconcile {
+            let setup_fresh = account
+                .cached_setup(&intent.symbol)
+                .await
+                .is_some_and(|setup| now_ms() - setup.verified_at < SYMBOL_SETUP_TTL_MS);
+            if !setup_fresh {
+                if let Some(setup) = fetch_symbol_setup(&mut core, &intent.symbol).await {
+                    account.remember_setup(&intent.symbol, setup).await;
+                }
+            }
         }
         let positions = position_rows(&mut core, &intent.symbol).await?;
         if position_value(&positions, &intent.symbol, intent.side.position_side(), "positionAmt").abs() > 0.0 {
@@ -247,6 +299,7 @@ impl Trader {
             || opposite_orders;
 
         let quote = book_quote(&mut core, &intent.symbol).await?;
+        let quoted_at = now_ms();
         let buy = intent.side.entry() == "buy";
         let reference = if buy { quote.ask } else { quote.bid };
         let amount = order_amount(&core, &unified, &market, intent.notional, reference)?;
@@ -276,7 +329,7 @@ impl Trader {
                 ));
             }
         }
-        Ok(Plan { unified, tick, shared_leverage, quote, amount, limit, expected_price, notional, margin, available })
+        Ok(Plan { unified, tick, shared_leverage, quote, quoted_at, amount, limit, expected_price, notional, margin, available })
     }
 
     /// 对账结果太旧或上次失败时，开仓前现对一次。
@@ -834,6 +887,7 @@ pub(super) struct Plan {
     /// 同一合约的另一方向已有仓位或挂单：杠杆共用，只核对不修改。
     pub shared_leverage: bool,
     pub quote: Quote,
+    pub quoted_at: i64,
     pub amount: f64,
     pub limit: f64,
     /// 按现在的盘口吃完这笔数量的预估均价。

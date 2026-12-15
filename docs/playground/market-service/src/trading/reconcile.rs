@@ -79,40 +79,74 @@ impl Trader {
         let account = self.account.read().await;
         let Some(exchange) = &account.exchange else { return; };
         let now = now_ms();
-        let mut attempts = self.verify_attempts.lock().await;
-        let Some(mut trade) = self.store.trades_opened_since(now - 3 * 86_400_000).unwrap_or_default().into_iter()
+        let recent_trades: Vec<Trade> = self
+            .store
+            .trades_opened_since(now - 3 * 86_400_000)
+            .unwrap_or_default()
+            .into_iter()
             .filter_map(|row| serde_json::from_value::<Trade>(row).ok())
+            .filter(|trade| trade.mode == account.settings.mode && account.matches_key(trade.account_fingerprint.as_deref()))
+            .collect();
+        let mut attempts = self.verify_attempts.lock().await;
+        let Some(mut trade) = recent_trades
+            .iter()
             .filter(|trade| matches!(trade.status.as_str(), "closed" | "failed") && trade.entry_price.is_some()
                 && trade.verification.is_none()
                 && trade.closed_at.is_some_and(|closed| now - closed >= DELAY_MS)
-                && trade.mode == account.settings.mode && account.matches_key(trade.account_fingerprint.as_deref())
                 && attempts.get(&trade.id).is_none_or(|(_, last)| now - last >= RETRY_MS))
             .min_by_key(|trade| trade.closed_at)
+            .cloned()
         else { return; };
         let Ok(mut core) = exchange.try_lock() else { return; };
         let closed = trade.closed_at.unwrap_or(now);
+        let has_overlap = recent_trades.iter().any(|other| {
+            other.id != trade.id
+                && other.symbol == trade.symbol
+                && other.entry_price.is_some()
+                && other.opened_at <= closed + 5_000
+                && other.closed_at.unwrap_or(now) >= trade.opened_at - 5_000
+        });
         let request = [ExchangeValue::from_json(&json!({
             "symbol": trade.symbol, "startTime": trade.opened_at - 60_000, "endTime": (closed + DELAY_MS).min(now), "limit": 1000,
         }))];
         let fills = typed(core.fapi_private_get_user_trades(&request)).await.map(|value| value.to_json());
+        // 只有持仓期跨过整点时才查资金费流水（省一次请求，也避免非整点短单受相邻交易干扰）。
+        let incomes = if guard::crosses_funding_hour(trade.opened_at - 5_000, closed + 5_000) {
+            let income_req = [ExchangeValue::from_json(&json!({
+                "symbol": trade.symbol,
+                "incomeType": "FUNDING_FEE",
+                "startTime": trade.opened_at - 60_000,
+                "endTime": (closed + 60_000).min(now),
+                "limit": 1000,
+            }))];
+            Some(typed(core.fapi_private_get_income(&income_req)).await.map(|value| value.to_json()))
+        } else {
+            None
+        };
         drop(core);
-        let result = match fills {
-            Ok(Value::Array(fills)) => guard::verify_fills(&trade, &fills, now),
-            Ok(_) => Err("成交记录格式不对".into()),
-            Err(error) => Err(format!("查成交记录失败：{error}")),
+        let result = match (fills, incomes) {
+            (Ok(Value::Array(fills)), None) => guard::verify_fills_with_funding(&trade, &fills, &[], has_overlap, now),
+            (Ok(Value::Array(fills)), Some(Ok(Value::Array(incomes)))) => {
+                guard::verify_fills_with_funding(&trade, &fills, &incomes, has_overlap, now)
+            }
+            (Ok(Value::Array(_)), Some(Ok(_))) => Err("资金费记录格式不对".into()),
+            (Ok(Value::Array(_)), Some(Err(error))) => Err(format!("查资金费记录失败：{error}")),
+            (Ok(_), _) => Err("成交记录格式不对".into()),
+            (Err(error), _) => Err(format!("查成交记录失败：{error}")),
         };
         match result {
             Ok(verification) => {
                 attempts.remove(&trade.id);
                 let diff = verification["diff"].as_f64().unwrap_or(0.0);
+                let funding = verification["funding"].as_f64().unwrap_or(0.0);
                 trade.verification = Some(verification.clone());
                 let _ = self.save(&trade);
                 if diff.abs() >= 0.5 {
                     let mut lines = guard::trade_lines(&trade);
                     lines.push(format!(
-                        "按成交记录核对：实际 {:+.2} USDT（估算 {:+.2}，差 {:+.2}，手续费 {:.2}）",
+                        "按成交与资金费核对：实际 {:+.2} USDT（估算 {:+.2}，差 {:+.2}，手续费 {:.2}，资金费 {:+.2}）",
                         verification["net"].as_f64().unwrap_or(0.0), verification["estimated"].as_f64().unwrap_or(0.0),
-                        diff, verification["fees"].as_f64().unwrap_or(0.0)
+                        diff, verification["fees"].as_f64().unwrap_or(0.0), funding
                     ));
                     self.notify("【盈亏核对】实际和估算差得较多", lines, format!("verify:{}", trade.id));
                 }

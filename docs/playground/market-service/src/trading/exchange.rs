@@ -357,6 +357,51 @@ pub(super) async fn check_open_orders(core: &mut BinanceusdmCore, symbol: &str, 
     Ok(pending.into_iter().any(|order| order["positionSide"] == side.opposite().position_side()))
 }
 
+/// 合约当前的逐仓与杠杆设置快照（按账户缓存，减少开仓热路径的签名 REST 往返）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SymbolSetup {
+    pub isolated: bool,
+    pub leverage: u32,
+    pub verified_at: i64,
+}
+
+/// 逐仓与杠杆快照有效期：10 分钟内确认过且匹配的设置不再重复调用修改接口。
+pub(super) const SYMBOL_SETUP_TTL_MS: i64 = 10 * 60_000;
+/// `prepare()` 刚拉取的买一卖一在这个毫秒数以内（且未发生改逐仓/改杠杆的网络耗时）可直接复用发单。
+pub(super) const FRESH_PLAN_QUOTE_MS: i64 = 500;
+
+/// 判断开仓前是否需要调用「切逐仓」和「设杠杆」接口，返回 `(need_isolated, need_leverage)`。
+/// 另一方向已有持仓或挂单（`shared_leverage = true`）时始终现查杠杆，避免多空共用杠杆不一致。
+pub(super) fn setup_actions(
+    cached: Option<SymbolSetup>,
+    want_isolated: bool,
+    want_leverage: u32,
+    shared_leverage: bool,
+    now: i64,
+) -> (bool, bool) {
+    let fresh = cached.filter(|setup| now >= setup.verified_at && now - setup.verified_at < SYMBOL_SETUP_TTL_MS);
+    let need_isolated = want_isolated && !fresh.is_some_and(|setup| setup.isolated);
+    let need_leverage = shared_leverage || !fresh.is_some_and(|setup| setup.leverage == want_leverage);
+    (need_isolated, need_leverage)
+}
+
+/// 从币安 `/fapi/v1/symbolConfig` 响应中提取某个合约的逐仓与杠杆配置。
+pub(super) fn parse_symbol_setup(rows: &Value, symbol: &str, now: i64) -> Option<SymbolSetup> {
+    let row = rows.as_array()?.iter().find(|row| row["symbol"] == symbol)?;
+    let isolated = row["marginType"].as_str()?.eq_ignore_ascii_case("ISOLATED");
+    let leverage = number(&row["leverage"])
+        .filter(|value| value.is_finite() && (1.0..=125.0).contains(value))
+        .map(|value| value.round() as u32)?;
+    Some(SymbolSetup { isolated, leverage, verified_at: now })
+}
+
+/// 只读查询合约当前的逐仓与杠杆状态，供后台预检预热缓存，不修改交易所设置。
+pub(super) async fn fetch_symbol_setup(core: &mut BinanceusdmCore, symbol: &str) -> Option<SymbolSetup> {
+    let query = [ExchangeValue::from_json(&json!({"symbol": symbol}))];
+    let config = typed(core.fapi_private_get_symbol_config(&query)).await.ok()?.to_json();
+    parse_symbol_setup(&config, symbol, now_ms())
+}
+
 /// 把合约切换为逐仓。已经是逐仓时币安返回 -4046，视为成功；有全仓持仓或挂单时无法切换，拒绝开仓。
 pub(super) async fn set_isolated_margin(core: &mut BinanceusdmCore, symbol: &str) -> TradeResult<()> {
     let request = [ExchangeValue::from_json(&json!({"symbol": symbol, "marginType": "ISOLATED"}))];
