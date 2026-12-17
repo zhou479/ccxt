@@ -11,6 +11,7 @@ struct DeskOrder {
     alert_id: String,
     side: Side,
     account_revision: String,
+    checked_at: Option<i64>,
     #[serde(default)]
     confirm: Option<String>,
 }
@@ -96,7 +97,7 @@ pub(super) async fn desk_submit(
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
-    match detached(async move { desk.submit(&order.symbol, &order.alert_id, order.side, revision, order.confirm.as_deref()).await }).await {
+    match detached(async move { desk.submit(&order.symbol, &order.alert_id, order.side, revision, order.checked_at, order.confirm.as_deref()).await }).await {
         Ok(result) => trading_response(result),
         Err(response) => response,
     }

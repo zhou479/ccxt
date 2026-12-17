@@ -18,6 +18,7 @@ mod routes;
 mod store;
 mod streams;
 mod strategy;
+mod shadow;
 mod test_strategy;
 mod tokenomics;
 mod trading;
@@ -198,6 +199,13 @@ async fn run() -> store::Result<()> {
         let stop = stopped.clone();
         tasks.push(health::supervise(Arc::clone(&health), "策略预检", stopped.clone(), move || {
             desk::supervise(Arc::clone(&desk), stop.clone())
+        }));
+    }
+    if let (Some(store),Some(history),Some(desk)) = (store.clone(),history.clone(),desk.clone()) {
+        let tracker = Arc::new(shadow::Tracker::new(store,history,desk.shadow_settings(),binance.clone(),radar.clone(),stopped.clone()));
+        let stop = stopped.clone();
+        tasks.push(health::supervise(Arc::clone(&health), "异动跟踪与影子复盘", stopped.clone(), move || {
+            shadow::supervise(tracker.clone(), stop.clone())
         }));
     }
     let draining = trader.clone();

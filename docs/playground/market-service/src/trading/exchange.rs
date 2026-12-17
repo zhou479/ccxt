@@ -610,7 +610,7 @@ pub(super) async fn order_book(core: &mut BinanceusdmCore, symbol: &str) -> Trad
 }
 
 /// 在限价以内按盘口逐档吃掉 `amount`，返回预估成交均价；吃不满时返回限价以内能吃到的数量。
-pub(super) fn fill_estimate(levels: &[(f64, f64)], amount: f64, limit: f64, buy: bool) -> Result<f64, f64> {
+pub(crate) fn fill_estimate(levels: &[(f64, f64)], amount: f64, limit: f64, buy: bool) -> Result<f64, f64> {
     let (mut filled, mut quote) = (0.0, 0.0);
     for &(price, size) in levels {
         if (buy && price > limit) || (!buy && price < limit) {

@@ -18,7 +18,7 @@ const SIDE = { long: "做多", short: "做空" };
 
 const state = {
   data: null, error: "", monitor: null, monitorError: "",
-  direction: "all", passedOnly: false, plusOnly: false, shown: PAGE,
+  direction: "all", passedOnly: false, plusOnly: false, shadowOnly: false, shadowSlot: null, shown: PAGE,
   selected: null, side: null,
   dirty: false, saving: false, formMessage: "",
   plan: null, planAt: 0, planError: "", busy: false, confirm: "", result: null,
@@ -112,17 +112,24 @@ function precheckTag(precheck, label) {
 }
 
 /** 告警组 + 对应的候选（只有有效时间内、每个币最新那一组告警才有候选）。按筛选条件过滤。 */
+// 复盘时按告警编号逐条展开，避免同币后续告警遮住先前的影子结果。
+function displayedGroups() {
+  if (!state.shadowOnly) return alertGroups(state.monitor?.records);
+  return (state.monitor?.records ?? []).map((record) => ({ id: String(record.id), symbol: record.event.symbol, records: [record] }));
+}
+
 function rows() {
   const candidates = new Map((state.data?.candidates ?? []).map((candidate) => [String(candidate.alertId), candidate]));
-  return alertGroups(state.monitor?.records).map((group) => ({ group, candidate: candidates.get(String(group.records[0].id)) ?? null }))
+  return displayedGroups().map((group) => ({ group, candidate: candidates.get(String(group.records[0].id)) ?? null }))
     .filter(({ group, candidate }) => {
       const event = group.records[0].event;
       if (state.direction === "up" && event.change <= 0) return false;
       if (state.direction === "down" && event.change >= 0) return false;
       if (state.plusOnly) {
-        const checkup = event.context?.checkup;
+        const checkup = candidate ?? event.context?.checkup;
         if (!checkup || checkup.plus <= checkup.minus) return false;
       }
+      if (state.shadowOnly) return Boolean(state.data?.shadow?.[group.records[0].id]) && (!state.passedOnly || candidate?.passed === true);
       return state.passedOnly ? candidate?.passed === true : !conditionsOn() || Boolean(candidate);
     });
 }
@@ -140,11 +147,12 @@ function statusView(candidate, trading) {
 }
 
 function rowView({ group, candidate }, trading) {
-  const verdict = candidate?.decision;
+  const series = state.data?.shadow?.[group.records[0].id] ?? [];
+  const verdict = candidate?.decision ?? series.findLast((s) => s.decision)?.decision;
   const invalid = verdict?.side && candidate.calc?.[verdict.side]?.problem;
   return html`<tr class="alert-tr${state.selected === group.id ? " open" : ""}${candidate ? "" : " dim"}" data-action="select" data-id="${group.id}">
     ${alertCells(group, state.data?.prices)}
-    <td>${invalid ? html`<span class="tag warn" title="${invalid}">结构失效</span>` : verdict?.label ?? "—"}</td><td>${statusView(candidate, trading)}</td>
+    <td>${candidate?.missed ? "复查缺样" : invalid ? html`<span class="tag warn" title="${invalid}">结构失效</span>` : verdict?.label ?? "—"}</td><td>${statusView(candidate, trading)}</td>
   </tr>`;
 }
 
@@ -165,6 +173,7 @@ function listView() {
       <span class="seg">${seg("all", "全部")}${seg("up", "上涨")}${seg("down", "下跌")}</span>
       <label><input type="checkbox" data-action="passed-only" ${state.passedOnly ? "checked" : ""}> 只看符合条件</label>
       <label><input type="checkbox" data-action="plus-only" ${state.plusOnly ? "checked" : ""}> 只看加分多于减分</label>
+      <label><input type="checkbox" data-action="shadow-only" ${state.shadowOnly ? "checked" : ""}> 影子复盘（含过期）</label>
       <span class="grow"></span>
       <span class="muted">${conditionsOn()
         ? `最近 ${fresh} 分钟 · 符合条件 ${meets} / ${data.candidates.length} 个币`
@@ -202,7 +211,7 @@ function planView(plan) {
 
 /** 选中的告警组和它的候选。 */
 function selection() {
-  const group = alertGroups(state.monitor?.records).find((item) => item.id === state.selected);
+  const group = displayedGroups().find((item) => item.id === state.selected);
   if (!group) return null;
   const candidate = (state.data?.candidates ?? []).find((item) => String(item.alertId) === String(group.records[0].id)) ?? null;
   return { group, candidate };
@@ -239,7 +248,8 @@ function orderView(candidate) {
     : !permitted(state.side) ? "当前方向未通过策略条件，仅供测算。"
     : state.dirty ? "下单参数改了还没保存，先保存。" : "";
   return html`
-    <h3 class="panel-title">告警时 · ${candidate.decision?.label ?? "暂无体检结论"}</h3>
+    <h3 class="panel-title">${candidate.missed ? "上次有效体检" : candidate.slot ? "最近复查" : "告警时"} · ${candidate.decision?.label ?? "暂无体检结论"}</h3>
+    ${candidate.missed ? html`<div class="notice warn">${candidate.missed}，下方为历史判断。</div>` : ""}
     ${(candidate.decision?.reasons ?? []).map((reason) => html`<p class="muted">${reason}</p>`)}
     ${estimateView(candidate,viewSide)}
     <h3 class="panel-title">候选条件 ${candidate.meets ? html`<span class="tag up">全部满足</span>` : html`<span class="tag down">有不满足的</span>`}
@@ -270,6 +280,38 @@ function orderView(candidate) {
     ${state.result ? html`<div class="notice ${state.result.kind}">${state.result.text}</div>` : ""}`;
 }
 
+function shadowView(series) {
+  if (!series?.length) return "";
+  const latest = series.findLast((point) => point.status !== "waiting") ?? series[0];
+  const selected = series.find((point) => state.shadowSlot === point.slot) ?? latest;
+  const stage = { waiting: "待采样", missed: "错过采样", pending: "等待结算", done: "已复盘", gap: "行情缺口", invalid: "无法模拟" };
+  const label = (slot) => slot === 0 ? "首检" : slot < 60 ? `+${slot}秒` : `+${slot / 60}分`;
+  const path = (key) => {
+    const leg = selected[key];
+    if (!leg) return "";
+    const out = leg.outcome;
+    const exit = { stop: "止损", take: "止盈", time: "到期" };
+    return html`<div class="kv"><strong>${key === "chase" ? "追" : "反"} · ${SIDE[leg.side]} ${leg.admitted ? "准入" : "对照"}</strong>
+        ${out ? html`<strong class="${out.net > 0 ? "up" : "down"}">${exit[out.exit]} · 净 ${percent(out.net, 3)}</strong>` : ""}</div>
+      ${leg.price ? html`<p class="muted">入 ${fixed(leg.price,8)} · 损 ${fixed(leg.stop,8)} · 盈 ${fixed(leg.take,8)} · 净 ${fixed(leg.rr,2)}R</p>` : ""}
+      ${leg.reason ? html`<p class="muted">${leg.reason}</p>` : ""}
+      ${out ? html`<p class="muted">最大浮盈 ${percent(out.mfe)} · 最大浮亏 ${percent(out.mae)}</p>` : ""}`;
+  };
+  return html`<h3 class="panel-title">持续跟踪 · 影子复盘</h3>
+    <div class="controls">${series.map((point) => html`<button type="button" data-action="shadow-slot" data-slot="${point.slot}"
+      class="btn small" aria-pressed="${point.slot === selected.slot}" ${point.status === "waiting" ? "disabled" : ""}>
+      ${point.slot === selected.slot ? "● " : ""}${label(point.slot)} · ${{chase:"追",fade:"反",skip:"看",veto:"拒"}[point.decision?.action] ?? (point.status === "waiting" ? "待" : "缺")}</button>`)}</div>
+    <div class="confirm-box">
+      <strong>${label(selected.slot)} · ${stage[selected.status]} ${selected.at ? ago(selected.at) : ""}</strong>
+      ${selected.reason ? html`<div class="notice warn">${selected.reason}</div>` : ""}
+      ${selected.decision ? html`<p>${selected.decision.label} · OI ${percent(selected.oi)} · 主动买入 ${selected.buy == null ? "—" : fixed(100 * selected.buy,1)+"%"}</p>
+        <p class="muted">${selected.decision.reasons?.[0]}</p>` : ""}
+      ${path("chase")}${path("fade")}
+      ${selected.latencyMs != null ? html`<p class="muted">实际采样在告警后 ${fixed(selected.latencyMs / 1000, 1)} 秒。</p>` : ""}
+      <p class="muted">公开盘口模拟，含预估手续费和滑点，不含资金费。追与反独立对照，不下单。切换时点只影响复盘。</p>
+    </div>`;
+}
+
 function drawerView() {
   if (!state.selected) {
     return html`<div class="side-empty"><h2 class="card-title">开仓计划</h2>
@@ -288,9 +330,10 @@ function drawerView() {
       <button type="button" class="drawer-close" data-action="close" aria-label="取消选中">✕</button>
     </div>
     ${alertFactsView(group)}
+    ${shadowView(state.data?.shadow?.[group.records[0].id])}
     ${candidate ? orderView(candidate)
-      : html`<div class="notice">这串告警已经超过 ${state.data?.config.conditions.freshMinutes ?? 30} 分钟（候选有效时间），不能下单，只能看。</div>`}
-    <h3 class="panel-title">体检分析</h3>
+      : html`<div class="notice">该告警已过期或被同币新告警替代，仅供复盘。</div>`}
+    <h3 class="panel-title">告警时的原始体检</h3>
     ${alertSummaryView(group)}
     <h3 class="panel-title">走势和盘口</h3>
     ${coinView(event.symbol)}
@@ -324,7 +367,7 @@ async function load(ctx) {
   if (desk.status === "fulfilled") {
     if (state.plan && (state.plan.accountRevision !== desk.value.trading.accountRevision ||
         JSON.stringify(state.data?.config) !== JSON.stringify(desk.value.config) ||
-        !desk.value.candidates.some((row) => row.alertId === state.plan.alertId && row.passed))) resetPlan();
+        !desk.value.candidates.some((row) => row.alertId === state.plan.alertId && row.passed && row.checkedAt === state.plan.checkedAt && (!row.requiredSide || row.requiredSide === state.side)))) resetPlan();
     state.data = desk.value;
     state.error = "";
     if (!state.dirty) fillForm(desk.value.config);
@@ -399,7 +442,7 @@ async function order(ctx) {
   state.busy = true;
   paint(ctx);
   const result = await ctx.api("/api/desk/order", "POST", {
-    alertId: plan.alertId, symbol: plan.symbol, side: state.side, accountRevision: plan.accountRevision,
+    alertId: plan.alertId, checkedAt: plan.checkedAt, symbol: plan.symbol, side: state.side, accountRevision: plan.accountRevision,
     confirm: plan.confirmRequired ? confirm : undefined,
   }, { timeout: 120_000 });
   state.busy = false;
@@ -416,6 +459,7 @@ async function order(ctx) {
 }
 
 function close(ctx) {
+  state.shadowSlot = null;
   state.selected = null;
   state.side = null;
   state.result = null;
@@ -457,9 +501,11 @@ export default {
     });
     delegate(root, "click", "[data-action]", (event, target) => {
       const action = target.dataset.action;
+      if (action === "shadow-slot") { state.shadowSlot = Number(target.dataset.slot); return paint(ctx); }
       if (action === "select") {
         // 再点一次已经选中的行就收起。
         if (state.selected === target.dataset.id) return close(ctx);
+        state.shadowSlot = null;
         state.selected = target.dataset.id;
         state.side = null;
         state.result = null;
@@ -480,6 +526,7 @@ export default {
       else if (action === "order") void order(ctx);
     });
     delegate(root, "change", "[data-action]", (event, target) => {
+      if (target.dataset.action === "shadow-only") { state.shadowOnly = target.checked; state.shown = PAGE; close(ctx); }
       if (target.dataset.action === "passed-only") { state.passedOnly = target.checked; state.shown = PAGE; paint(ctx); }
       if (target.dataset.action === "plus-only") { state.plusOnly = target.checked; state.shown = PAGE; paint(ctx); }
     });

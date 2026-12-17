@@ -174,6 +174,10 @@ fn structure(order: &OrderParams, facts: &Value, follow: bool) -> Option<Structu
 
 /// 观察阶段以最新价和示例成本试算。执行阶段由同一个结构模型按盘口均价重算。
 pub fn calc(order: &OrderParams, facts: &Value, price: f64, side: Side, follow: bool) -> Calc {
+    calc_with_cost(order, facts, price, side, follow, SIZING_COST_PERCENT)
+}
+
+pub(crate) fn calc_with_cost(order: &OrderParams, facts: &Value, price: f64, side: Side, follow: bool, cost: f64) -> Calc {
     let model = structure(order, facts, follow);
     let (stop, target, mut problem) = match model {
         Some(m) if price > 0.0 => m.distances(price, side, order.leverage),
@@ -185,7 +189,6 @@ pub fn calc(order: &OrderParams, facts: &Value, price: f64, side: Side, follow: 
         None if order.dynamic_tp_sl => "缺少完整 ATR 或结构，按固定幅度试算".into(),
         None => "使用手动固定幅度".into(),
     };
-    let cost = SIZING_COST_PERCENT;
     let sized = if order.risk_usdt > 0.0 { (order.risk_usdt * 100.0 / (stop + cost)).min(order.notional) } else {order.notional};
     let required = order.min_net_rr * (stop + cost) + cost;
     if price <= 0.0 { problem = Some("缺少有效参考价。".into()); }
@@ -356,7 +359,10 @@ pub fn candidates_with(alerts: &[Value], conditions: &Conditions, params: &Order
     let mut rows: Vec<Value> = order.into_iter().filter_map(|symbol| {
         let (alert, count) = picked.remove(&symbol)?;
         let event = &alert["event"];
-        let checks = evaluate(event, conditions);
+        let mut checks = evaluate(event, conditions);
+        if let Some(reason)=alert["missed"].as_str() {
+            checks.push(check("refresh","复查",false,reason.to_owned()));
+        }
         let meets = checks.iter().all(|check| check["pass"] == true);
         let checkup = &event["context"]["checkup"];
         let decision = &checkup["decision"];
@@ -373,6 +379,9 @@ pub fn candidates_with(alerts: &[Value], conditions: &Conditions, params: &Order
         Some(json!({
             "symbol": symbol,
             "alertId": alert["id"],
+            "checkedAt": checkup["checkedAt"],
+            "slot": alert["slot"],
+            "missed": alert["missed"],
             "time": event["time"],
             "change": event["change"],
             "price": event["price"],
@@ -412,6 +421,7 @@ fn side_name(side: Side) -> &'static str {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Precheck {
+    checked_at: Option<i64>,
     at: i64,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -434,6 +444,7 @@ fn next_due(rows: &[Value], prechecks: &HashMap<(String, &'static str), Precheck
             if !allowed(row,side) {continue;}
             let due_at = match prechecks.get(&(id.to_owned(), side_name(side))) {
                 None => 0,
+                Some(previous) if previous.checked_at != row["checkedAt"].as_i64() => 0,
                 Some(previous) => previous.at + if previous.ok { RECHECK_OK_MS } else { RECHECK_BLOCKED_MS },
             };
             if due_at <= now && best.as_ref().is_none_or(|(at, ..)| due_at < *at) {
@@ -450,7 +461,7 @@ pub struct Desk {
     /// 共享行情：取各合约的现价给页面。
     streams: Arc<Streams>,
     path: PathBuf,
-    config: Mutex<Config>,
+    config: Arc<Mutex<Config>>,
     /// 后台预检结果，按（告警编号, long/short）存。改参数或换模式后清空。
     prechecks: Mutex<HashMap<(String, &'static str), Precheck>>,
     /// 上次预检时的模式和账号版本；变了就清空旧结果。
@@ -464,7 +475,11 @@ impl Desk {
             .and_then(|content| serde_json::from_slice::<Config>(&content).ok())
             .filter(|config| config.problem().is_none())
             .unwrap_or_default();
-        Self { store, trader, streams, path, config: Mutex::new(config), prechecks: Mutex::new(HashMap::new()), revision: Mutex::new(String::new()) }
+        Self { store, trader, streams, path, config: Arc::new(Mutex::new(config)), prechecks: Mutex::new(HashMap::new()), revision: Mutex::new(String::new()) }
+    }
+
+    pub(crate) fn shadow_settings(&self) -> Arc<Mutex<Config>> {
+        self.config.clone()
     }
 
     fn config(&self) -> Config {
@@ -484,8 +499,9 @@ impl Desk {
     fn current(&self, now: i64) -> Result<Vec<Value>, String> {
         let config = self.config();
         let conditions = config.conditions;
-        let alerts = self.store.recent_alerts(now - i64::from(conditions.fresh_minutes) * MINUTE)
+        let mut alerts = self.store.recent_alerts(now - i64::from(conditions.fresh_minutes) * MINUTE)
             .map_err(|_| "读不到告警记录。".to_owned())?;
+        crate::shadow::refresh(&self.store,&mut alerts,now).map_err(|_|"读取动态体检失败。")?;
         let mut rows = candidates_with(&alerts, &conditions, &config.order, now);
         let prices = self.streams.prices(rows.iter().filter_map(|r|r["symbol"].as_str()), MINUTE);
         for row in &mut rows {
@@ -524,12 +540,12 @@ impl Desk {
         }
     }
 
-    fn remember(&self, alert_id: &str, side: Side, result: &Result<Value, String>) {
+    fn remember(&self, candidate: &Value, side: Side, result: &Result<Value, String>) {
         let precheck = match result {
-            Ok(plan) => Precheck { at: now_ms(), ok: true, plan: Some(plan.clone()), reason: None },
-            Err(reason) => Precheck { at: now_ms(), ok: false, plan: None, reason: Some(reason.clone()) },
+            Ok(plan) => Precheck { checked_at: candidate["checkedAt"].as_i64(), at: now_ms(), ok: true, plan: Some(plan.clone()), reason: None },
+            Err(reason) => Precheck { checked_at: candidate["checkedAt"].as_i64(), at: now_ms(), ok: false, plan: None, reason: Some(reason.clone()) },
         };
-        self.prechecks.lock().expect("desk prechecks lock poisoned").insert((alert_id.to_owned(), side_name(side)), precheck);
+        self.prechecks.lock().expect("desk prechecks lock poisoned").insert((candidate["alertId"].as_str().unwrap_or_default().to_owned(), side_name(side)), precheck);
     }
 
     /// 页面用的整体状态：参数、模式、候选（带两个方向的预检结果）。
@@ -539,16 +555,18 @@ impl Desk {
         let prechecks = self.prechecks.lock().expect("desk prechecks lock poisoned").clone();
         for row in &mut rows {
             let id = row["alertId"].as_str().unwrap_or_default().to_owned();
+            let fresh = |p: &&Precheck| p.checked_at == row["checkedAt"].as_i64();
             row["prechecks"] = json!({
-                "long": prechecks.get(&(id.clone(), "long")),
-                "short": prechecks.get(&(id, "short")),
+                "long": prechecks.get(&(id.clone(), "long")).filter(fresh),
+                "short": prechecks.get(&(id, "short")).filter(fresh),
             });
         }
         // 页面表格里的告警（最近 200 条）涉及的合约的现价；行情断开超过 1 分钟的不给。
         let recent = self.store.recent_alerts(now_ms() - 30 * 24 * 60 * MINUTE).unwrap_or_default();
         let symbols: std::collections::BTreeSet<&str> = recent.iter().filter_map(|alert| alert["event"]["symbol"].as_str()).collect();
         let prices = self.streams.prices(symbols, MINUTE);
-        Ok(json!({"config": self.config(), "trading": mode, "candidates": rows, "prices": prices, "updatedAt": now_ms()}))
+        let shadow=crate::shadow::timeline(&self.store,&recent).map_err(|_|"读取影子复盘失败。")?;
+        Ok(json!({"shadow":shadow,"config": self.config(), "trading": mode, "candidates": rows, "prices": prices, "updatedAt": now_ms()}))
     }
 
     /// 找到当前候选；不在候选里（过期了、被隐藏了）时说明原因。
@@ -563,14 +581,20 @@ impl Desk {
         if !allowed(&candidate, side) { return Err("当前体检未通过或方向与剧本不一致，请查看诊断。".into()); }
         let result = self.trader.preview(self.intent(&candidate, side), account_revision).await;
         if result.as_ref().err().is_none_or(|reason| reason != crate::trading::BUSY) {
-            self.remember(alert_id, side, &result);
+            self.remember(&candidate, side, &result);
         }
-        result
+        result.map(|mut plan| {
+            plan["checkedAt"]=candidate["checkedAt"].clone();
+            plan
+        })
     }
 
     /// 下单：只对满足全部候选条件的候选下单。
-    pub async fn submit(&self, symbol: &str, alert_id: &str, side: Side, account_revision: uuid::Uuid, confirm: Option<&str>) -> Result<Value, String> {
+    pub async fn submit(&self, symbol: &str, alert_id: &str, side: Side, account_revision: uuid::Uuid, checked_at: Option<i64>, confirm: Option<&str>) -> Result<Value, String> {
         let candidate = self.candidate(symbol,alert_id)?;
+        if candidate["checkedAt"].as_i64()!=checked_at {
+            return Err("异动体检已更新，请重新预检。".into());
+        }
         if !allowed(&candidate,side) {
             return Err(format!("{symbol} 当前体检未通过或方向与剧本不一致，请重新确认。"));
         }
@@ -605,7 +629,7 @@ impl Desk {
         let Some((row, side)) = self.next_due(&rows, now_ms()) else { return };
         let result = self.trader.precheck(self.intent(&row, side)).await;
         if result.as_ref().err().is_none_or(|reason| reason != crate::trading::SHUTTING_DOWN) {
-            self.remember(row["alertId"].as_str().unwrap_or_default(), side, &result);
+            self.remember(&row, side, &result);
         }
     }
 }
@@ -791,9 +815,9 @@ mod tests {
         // A 不能下单，从来不查；B 两个方向都没查过，先查追（做多）。
         let (picked, side) = next_due(&rows, &prechecks, 0).unwrap();
         assert_eq!((picked["symbol"].as_str().unwrap(), side), ("BUSDT", Side::Long));
-        prechecks.insert(("BUSDT".to_owned(), "long"), Precheck { at: 0, ok: true, plan: None, reason: None });
+        prechecks.insert(("BUSDT".to_owned(), "long"), Precheck { checked_at: None, at: 0, ok: true, plan: None, reason: None });
         assert_eq!(next_due(&rows, &prechecks, 0).unwrap().1, Side::Short);
-        prechecks.insert(("BUSDT".to_owned(), "short"), Precheck { at: 1_000, ok: false, plan: None, reason: None });
+        prechecks.insert(("BUSDT".to_owned(), "short"), Precheck { checked_at: None, at: 1_000, ok: false, plan: None, reason: None });
         // 能下单的 90 秒重查，不能下单的 3 分钟重查。
         assert!(next_due(&rows, &prechecks, 89_999).is_none());
         assert_eq!(next_due(&rows, &prechecks, RECHECK_OK_MS).unwrap().1, Side::Long);

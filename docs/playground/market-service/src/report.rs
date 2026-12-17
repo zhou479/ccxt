@@ -1,7 +1,7 @@
-//! 命令行复盘报告（`market-service report`）：只读查询本地 SQLite 数据库，汇总三张核心评估表：
+//! 命令行复盘报告（`market-service report`）：只读查询本地 SQLite 数据库，汇总影子跟踪与历史评估表：
 //!
 //! 1. **异动信号与体检（Checkup）有效性**：读取 `signal_sample`，按 24h 成交额四档扣除双边交易成本，
-//!    统计总体、「策略」页默认候选门槛（加分 ≥ 2 且减分 ≤ 1）、体检总分档位及 6 个单项（加分 / 减分）
+//!    统计总体、旧版候选门槛（加分 ≥ 2 且减分 ≤ 1）、体检总分档位及各单项（加分 / 减分）
 //!    在「顺势追单（chase）」和「反向操作（fade）」下的样本数、独立事件数、前后半段净均值、去掉最佳 2 笔均值与可信度。
 //! 2. **雷达结构事件后续走势**：读取 `radar_event`（横盘增仓 `quietOiSurge`、费率周期变化 `fundingInterval`、
 //!    新币上线 `listing`、下架排期 `delisting`），结合 `monitor.history.sqlite` 里的本地 K 线 / 雷达收盘价，
@@ -128,14 +128,14 @@ where
 pub fn usage() -> &'static str {
     "用法：playground-market-service report [选项]
 
-只读查询本地数据库，输出异动体检有效性、雷达事件后续走势与交易执行核账报告。
+只读查询本地数据库，输出实时影子交易复盘、异动体检有效性、雷达事件后续走势与交易执行核账报告。
 
 选项：
   --db <路径>         指定监控库路径（默认读 PLAYGROUND_MONITOR_DB 或 .cache/market-monitor/monitor.sqlite）
   --history <路径>    指定历史库路径（默认与监控库同目录的 *.history.sqlite）
   --days <天数>       只统计最近 N 天的数据（默认统计全部记录）
   --source <来源>     信号样本来源：live（默认，含体检影子记录）/ scan / all
-  --plan <0..14>      出场模拟方案编号（默认 4：固定止损 2% / 止盈 4% / 最长 60 分钟）
+  --plan <0..14>      传统样本出场模拟编号，不影响已冻结的影子计划（默认 4：固定止损 2% / 止盈 4% / 最长 60 分钟）
   --json              输出结构化 JSON（便于脚本二次分析）
   -h, --help          显示本帮助说明"
 }
@@ -289,6 +289,7 @@ pub struct TradeGroupRow {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FullReport {
+    pub shadow: Option<crate::shadow::summary::Summary>,
     pub generated_at: i64,
     pub since: Option<i64>,
     pub source: String,
@@ -353,7 +354,7 @@ pub fn build_report(
         .collect();
     let checkup_groups = vec![
         summarize_group("checkup_all", "含体检样本合计", &with_checkup),
-        summarize_group("desk_default", "策略页默认门槛 (加≥2 且 减≤1)", &desk_default),
+        summarize_group("desk_default", "旧版策略页默认门槛 (加≥2 且 减≤1)", &desk_default),
         summarize_group("plus_gt_minus", "加分 > 减分", &plus_gt_minus),
         summarize_group("plus_ge_3", "加分 ≥ 3", &plus_ge_3),
         summarize_group("plus_ge_4", "加分 ≥ 4", &plus_ge_4),
@@ -361,6 +362,9 @@ pub fn build_report(
     ];
 
     let item_defs = [
+        ("orderFlow", "主动订单流"),
+        ("basis", "基差"),
+        ("extension", "前置涨跌"),
         ("volume", "成交量"),
         ("openInterest", "持仓量"),
         ("liquidation", "爆仓"),
@@ -393,7 +397,11 @@ pub fn build_report(
     let radar_events = evaluate_radar_events(db, history, since)?;
     let trade_groups = evaluate_trades(db, since)?;
 
+    let shadow = if options.source != "scan" && table_exists(db,"spike_observation")? {
+        Some(crate::shadow::summary::build(db,since)?)
+    } else { None };
     Ok(FullReport {
+        shadow,
         generated_at: now,
         since,
         source: options.source.clone(),
@@ -894,6 +902,10 @@ pub fn format_report(report: &FullReport) -> String {
     );
     let _ = writeln!(out, "================================================================================\n");
 
+    if let Some(shadow) = &report.shadow {
+        crate::shadow::summary::render(&mut out,shadow);
+    }
+
     let _ = writeln!(
         out,
         "【一、异动信号与体检（Checkup）有效性】 已完成样本: {} (含体检影子记录: {} · 待满4h补算: {})",
@@ -905,7 +917,7 @@ pub fn format_report(report: &FullReport) -> String {
         write_group_table(&mut out, "1.1 总体基准对比", &report.signal_groups);
         if report.checkup_samples > 0 {
             write_group_table(&mut out, "1.2 体检总分筛选检验", &report.checkup_groups);
-            write_group_table(&mut out, "1.3 体检六项指标拆解", &report.checkup_items);
+            write_group_table(&mut out, "1.3 体检指标拆解", &report.checkup_items);
         } else {
             let _ = writeln!(out, "  （当前样本不含体检影子记录；只有实时告警 `--source live` 会附带告警当时的体检结果。）\n");
         }

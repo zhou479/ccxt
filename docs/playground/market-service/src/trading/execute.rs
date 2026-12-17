@@ -964,7 +964,7 @@ pub(super) struct Plan {
 pub(super) const TAKER_FEE_PERCENT: f64 = 0.05;
 
 /// 预估双边摩擦成本（%）：开平两次 taker 手续费 + 入场滑点 + 止损出场按 1.5 倍入场滑点预留。
-pub(super) fn round_trip_cost_percent(entry_slippage_percent: f64) -> f64 {
+pub(crate) fn round_trip_cost_percent(entry_slippage_percent: f64) -> f64 {
     TAKER_FEE_PERCENT * 2.0 + entry_slippage_percent.max(0.0) * 2.5
 }
 

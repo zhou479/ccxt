@@ -1,0 +1,278 @@
+use super::*;
+use crate::checkup::Facts;
+use crate::history::Bar;
+use crate::report;
+use crate::strategy::Rule;
+
+fn facts() -> Facts {
+    Facts {
+        volume_multiple: Some(8.),
+        open_interest_change: Some(2.),
+        funding_rate: Some(0.01),
+        taker_buy_share: Some(0.73),
+        recent_buy_share: Some(0.70),
+        btc_change: Some(0.02),
+        turnover_24h: Some(1e8),
+        basis_percent: Some(0.1),
+        pre_move_30m: Some(0.),
+        atr_percent: Some(0.6),
+        impulse_high: Some(101.),
+        impulse_low: Some(96.),
+        ..Facts::default()
+    }
+}
+
+fn signal() -> Value {
+    json!({"symbol":"XUSDT","price":99.5,"time":1000,"change":4.0,"seconds":30,"threshold":3,
+        "context":{"checkup":checkup::report(&facts(),true)}})
+}
+fn book() -> Value {
+    json!({"bids":[[99.99,100]],"asks":[[100,100]]})
+}
+
+fn setup() -> Store {
+    let store = Store::open_memory().unwrap();
+    let rule = Rule {
+        enabled: true,
+        ..Rule::default()
+    };
+    store.save_rule(rule).unwrap();
+    store.heartbeat("worker", "connected", 1000).unwrap();
+    assert!(store.confirm("a", &signal(), rule, "worker", 0, 1000).unwrap());
+    assert!(!store.confirm("a", &signal(), rule, "worker", 0, 1000).unwrap());
+    store
+}
+
+fn bar(open: f64, low: f64, high: f64, close: f64) -> Bar {
+    Bar {
+        time: 60_000,
+        end: 120_000,
+        open,
+        low,
+        high,
+        close,
+        quote: 1.,
+        taker_quote: 0.,
+    }
+}
+
+#[test]
+fn appointments_never_backfill_a_missed_quote_or_survive_stop() {
+    let store = setup();
+    assert_eq!(due_jobs(&store, 1000).unwrap()[0].slot, 0);
+    let jobs = due_jobs(&store, 32_000).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].slot, 30);
+    let recent = store.recent_alerts(0).unwrap();
+    let history = timeline(&store, &recent).unwrap();
+    assert_eq!(history["a"].as_array().unwrap().len(), 6);
+    assert_eq!(history["a"][0]["status"], "missed");
+    store.save_rule(Rule::default()).unwrap();
+    assert!(due_jobs(&store, 61_000).unwrap().is_empty());
+}
+
+#[test]
+fn fresh_flow_flips_side_without_moving_the_original_structure_or_erasing_veto() {
+    let mut e = signal();
+    let mut fresh = facts();
+    fresh.open_interest_change = Some(-2.);
+    fresh.taker_buy_share = Some(0.30);
+    fresh.impulse_high = Some(115.);
+    fresh.pre_move_30m = Some(18.);
+    let next = recheck(&e, fresh.clone());
+    assert_eq!(next["decision"]["action"], "fade");
+    assert_eq!(next["facts"]["impulseHigh"], 101.);
+    assert_eq!(next["facts"]["preMove30m"], 0.);
+    assert_eq!(e["context"]["checkup"]["decision"]["action"], "chase");
+    e["context"]["checkup"] = checkup::report(
+        &Facts {
+            delisting: true,
+            ..facts()
+        },
+        true,
+    );
+    assert_eq!(recheck(&e, fresh)["decision"]["action"], "veto");
+}
+
+#[test]
+fn two_sides_use_one_book_and_never_charge_entry_impact_twice() {
+    let config = Config::default();
+    let b = json!({"asks":[["100","0.05"],["100.2","1"]],"bids":[["99.98","1"]]});
+    let s = snapshot(&signal(), &config, Some(&b), 2000, 8000);
+    let chase = &s["chase"];
+    assert!(chase["plan"]["price"].as_f64().unwrap() > 100.);
+    assert_eq!(s["fade"]["plan"]["price"], 99.98);
+    assert_eq!(s["fade"]["admitted"], false);
+    assert!(
+        (number(&chase["plan"]["costPercent"]).unwrap()
+            - number(&chase["remainingCost"]).unwrap()
+            - number(&chase["slippage"]).unwrap())
+        .abs()
+            < 1e-9
+    );
+    let no_book = snapshot(&signal(), &config, None, 2000, 8000);
+    assert_eq!(no_book["chase"]["admitted"], false);
+    assert!(no_book["chase"]["plan"].is_null());
+    let thin = json!({"asks":[[100,0.02]],"bids":[[99,1]]});
+    let reduced = snapshot(&signal(), &config, Some(&thin), 2000, 8000);
+    assert_eq!(reduced["chase"]["plan"]["notional"], 1.9);
+}
+
+#[test]
+fn replay_rejects_lookahead_and_handles_double_touch_gap_and_timeout() {
+    let s = snapshot(&signal(), &Config::default(), Some(&book()), 2000, 8000);
+    let both = bar(100., 90., 120., 101.);
+    let r = replay::settle(&s, &[both]).unwrap();
+    assert_eq!(r["chase"]["exit"], "stop");
+    assert_eq!(r["fade"]["exit"], "stop");
+    assert_eq!(r["chase"]["mfe"], 0.);
+    assert_eq!(r["chase"]["net"], -1.8);
+    let gap = replay::settle(&s, &[bar(94., 91., 104., 96.)]).unwrap();
+    assert_eq!(gap["chase"]["net"], -6.1);
+    assert_eq!(gap["fade"]["exit"], "take");
+    let time = replay::settle(&s, &[bar(100., 99.5, 101., 100.6)]).unwrap();
+    assert_eq!(time["chase"]["exit"], "time");
+    assert_eq!(time["chase"]["mae"], -0.5);
+    assert_eq!(time["chase"]["net"], 0.5);
+    assert!(replay::settle(&s, &[Bar { time: 8000, ..both }]).is_err());
+    assert!(replay::settle(&s, &[]).is_err());
+    assert!(replay::complete(&[both], 60_000, 120_000));
+    assert!(!replay::complete(&[both, both], 60_000, 180_000));
+}
+
+#[test]
+fn veto_and_low_rr_are_counterfactuals_only() {
+    let mut e = signal();
+    e["context"]["checkup"] = checkup::report(
+        &Facts {
+            delisting: true,
+            ..facts()
+        },
+        true,
+    );
+    let s = snapshot(&e, &Config::default(), Some(&book()), 2000, 8000);
+    assert_eq!(s["chase"]["admitted"], false);
+    assert!(replay::settle(&s, &[bar(100., 97., 102., 101.)]).unwrap()["chase"].is_object());
+    let mut config = Config::default();
+    config.order.min_net_rr = 3.;
+    let s = snapshot(&signal(), &config, Some(&book()), 2000, 8000);
+    assert_eq!(s["chase"]["reason"], "净盈亏比不足");
+    assert_eq!(s["chase"]["admitted"], false);
+}
+
+#[test]
+fn desk_and_report_use_point_in_time_data_and_count_first_admission_once() {
+    let store = setup();
+    let config = Config::default();
+    let mut e = signal();
+    for slot in [0, 30, 60] {
+        if slot == 60 {
+            e["context"]["checkup"] = recheck(
+                &e,
+                Facts {
+                    open_interest_change: Some(-2.),
+                    taker_buy_share: Some(0.31),
+                    ..facts()
+                },
+            );
+        }
+        let sample = snapshot(&e, &config, Some(&book()), 2000 + slot * 1000, 8000 + slot * 1000);
+        assert!(sample[if slot == 60 { "fade" } else { "chase" }]["admitted"] == true);
+        let outcome = replay::settle(
+            &sample,
+            &[Bar {
+                time: 120_000,
+                end: 180_000,
+                ..bar(100., 99.9, 101., 100.5)
+            }],
+        )
+        .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE spike_observation SET status='done',snapshot=?,outcome=? WHERE alert='a' AND slot=?",
+                params![sample.to_string(), outcome.to_string(), slot],
+            )
+            .unwrap();
+    }
+    let mut alerts = store.recent_alerts(0).unwrap();
+    refresh(&store, &mut alerts, 70_000).unwrap();
+    let candidate = desk::candidates_with(&alerts, &config.conditions, &config.order, 70_000);
+    assert_eq!(candidate[0]["requiredSide"], "short");
+    assert_eq!(candidate[0]["passed"], true);
+    assert_eq!(
+        store.recent_alerts(0).unwrap()[0]["event"]["context"]["checkup"]["decision"]["action"],
+        "chase"
+    );
+    let history = timeline(&store, &alerts).unwrap();
+    assert_eq!(history["a"][2]["decision"]["action"], "fade");
+    assert_eq!(history["a"][0]["chase"]["outcome"]["net"], 0.4);
+    let opts = report::Options::default();
+    let r = report::build_report(&store.db().unwrap(), None, &opts, 100_000).unwrap();
+    assert!(report::format_report(&r).contains("首次准入"));
+    let stats = &json!(r)["shadow"];
+    assert_eq!(stats["first"]["chase/long"]["completed"], 1);
+    assert!(stats["first"]["fade/short"].is_null());
+    assert_eq!(stats["comparisons"]["T+060s fade · 准入 fade/short"]["samples"], 1);
+    store
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE spike_observation SET status='gap',outcome=NULL WHERE slot=0",
+            [],
+        )
+        .unwrap();
+    let updated = json!(summary::build(&store.db().unwrap(), None).unwrap());
+    assert_eq!(updated["first"]["chase/long"]["completed"], 0);
+    assert!(updated["first"]["chase/long"]["meanNet"].is_null());
+    assert_eq!(
+        store
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM trade", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn persisted_job_resumes_at_original_price_and_does_not_rewrite_after_stop() {
+    let folder = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let file = folder.join("monitor.sqlite");
+    let rule = Rule {
+        enabled: true,
+        ..Rule::default()
+    };
+    let s = Store::open(&file).unwrap();
+    s.save_rule(rule).unwrap();
+    s.heartbeat("watch", "connected", 1000).unwrap();
+    let mut e = signal();
+    let context = e["context"].take();
+    s.confirm("a", &e, rule, "watch", 0, 1000).unwrap();
+    assert!(due_jobs(&s, 2000).unwrap().is_empty());
+    s.save_context("a", &context, 7000).unwrap();
+    let job = due_jobs(&s, 8000).unwrap().remove(0);
+    let sample = snapshot(&job.event, &Config::default(), Some(&book()), 8000, 9000);
+    record(&s, &job, Some(sample.clone())).unwrap();
+    record(&s, &job, None).unwrap();
+    drop(s);
+    let s = Store::open(&file).unwrap();
+    let alerts = s.recent_alerts(0).unwrap();
+    assert_eq!(timeline(&s, &alerts).unwrap()["a"][0]["status"], "pending");
+    let late = due_jobs(&s, 32_000).unwrap().remove(0);
+    s.save_rule(Rule::default()).unwrap();
+    record(&s, &late, Some(sample.clone())).unwrap();
+    replay::save_outcome(&s, "a", 0, 0, Err("暂缺成交".into())).unwrap();
+    replay::save_outcome(&s, "a", 0, 1, replay::settle(&sample, &[bar(100., 99., 105., 100.)])).unwrap();
+    let timeline = timeline(&s, &alerts).unwrap();
+    assert_eq!(timeline["a"][0]["chase"]["price"], 100.);
+    assert_eq!(timeline["a"][0]["chase"]["outcome"]["exit"], "take");
+    assert_eq!(timeline["a"][1]["status"], "missed");
+    drop(s);
+    let db = Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let report = report::build_report(&db, None, &report::Options::default(), 100_000).unwrap();
+    assert_eq!(json!(report)["shadow"]["first"]["chase/long"]["meanNet"], 3.3);
+    drop(db);
+    std::fs::remove_dir_all(folder).unwrap();
+}

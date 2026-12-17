@@ -40,7 +40,8 @@ use crate::store::Store;
 use exchange::*;
 use guard::Pause;
 pub use records::*;
-pub(crate) use execute::net_risk_reward;
+pub(crate) use execute::{net_risk_reward, round_trip_cost_percent};
+pub(crate) use exchange::fill_estimate;
 pub use settings::*;
 
 /// 对外暴露单笔已结束交易的净盈亏计算（优先采用交易所事后核账结果），供离线复盘报告复用。

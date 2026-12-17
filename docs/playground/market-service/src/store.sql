@@ -28,3 +28,13 @@ CREATE TABLE IF NOT EXISTS radar_event (
     PRIMARY KEY (kind, symbol, ref)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS radar_event_time ON radar_event (time);
+
+-- 一个告警在每个计划时点只有一份观察。原始告警、采样时的决策和事后结果分开保存。
+CREATE TABLE IF NOT EXISTS spike_observation (
+    alert TEXT NOT NULL, slot INTEGER NOT NULL, started INTEGER NOT NULL,
+    due INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'waiting',
+    snapshot TEXT, outcome TEXT, reason TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (alert, slot)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS observation_due ON spike_observation(status, due);
+CREATE INDEX IF NOT EXISTS observation_time ON spike_observation(started);

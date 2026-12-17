@@ -134,6 +134,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT INTO monitor_rule VALUES (1, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [serde_json::to_string(&rule)?])?;
         if !rule.enabled {
+            tx.execute("UPDATE spike_observation SET status='missed', reason='已停止监控' WHERE status='waiting'", [])?;
             // 停止版本号 +1：停用之前还在核验的告警，旧的监控进程再写不进来。
             tx.execute("INSERT INTO auto_order_strategy_stop VALUES (?, 1) ON CONFLICT(strategyId) DO UPDATE SET version = version + 1", [STRATEGY])?;
         }
@@ -286,6 +287,9 @@ impl Store {
                 version
             ],
         )? == 1;
+        if inserted {
+            crate::shadow::schedule(&tx, id, event["time"].as_i64().unwrap_or(now))?;
+        }
         tx.commit()?;
         Ok(inserted)
     }
