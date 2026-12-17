@@ -6,6 +6,7 @@
 //! - **剧本 B · 挤压衰竭反手（`fade`）**：真实持仓量下降（平仓盘推动）或大额爆仓挤压，并与合约溢价过热 / 费率拥挤 / 订单流背离 / 末段追高形成双重确认；
 //! - **观望（`skip`）**：指标共振不足或方向信号互相打架，宁缺毋滥。
 //!
+//! 以上为基础剧本。实时采样由 chase 模块复核，反手仅作影子对照。
 //! 同时一并采集 1m ATR（波动率 %）与脉冲结构高低点存入 `facts`，供策略台动态测算止损止盈与净盈亏比（Net R:R）。
 
 use std::sync::Arc;
@@ -30,6 +31,7 @@ const MARKET_CONCURRENT_VETO: usize = 10;
 /// 体检用到的原始数字；取不到的为 `None`。
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Facts {
+    pub chase: Option<crate::chase::Evidence>,
     /// 告警窗口的成交额是平时的几倍。
     pub volume_multiple: Option<f64>,
     /// 告警窗口的成交额（USDT）。
@@ -111,12 +113,13 @@ pub async fn gather(
 ) -> Facts {
     let symbol = event["symbol"].as_str().unwrap_or_default();
     let time = event["time"].as_i64().unwrap_or_else(now_ms);
-    let (open_interest, premium, btc, ticker, klines) = tokio::join!(
+    let (open_interest, premium, btc, ticker, klines, mut chase) = tokio::join!(
         binance.get::<Vec<Value>>(Endpoint::OpenInterestHistory, json!({"symbol": symbol, "period": "5m", "limit": 24, "endTime": time})),
         binance.get::<Value>(Endpoint::PremiumIndex, json!({"symbol": symbol})),
         binance.get::<Vec<Value>>(Endpoint::Klines, json!({"symbol": "BTCUSDT", "interval": "1m", "limit": 5, "endTime": time})),
         binance.get::<Value>(Endpoint::Ticker, json!({"symbol": symbol})),
         binance.get::<Vec<Value>>(Endpoint::Klines, json!({"symbol": symbol, "interval": "1m", "limit": 35, "endTime": time})),
+        crate::chase::collect(binance, event, time),
     );
     let wait = time + LIQUIDATION_FLUSH_WAIT - now_ms();
     if wait > 0 {
@@ -145,13 +148,17 @@ pub async fn gather(
         .unwrap_or((None, None));
     let kline_stats = klines.ok()
         .filter(|rows| fresh_series(rows, |r| r[0].as_i64(), time, MINUTE))
-        .map(|rows| parse_symbol_klines(&rows)).unwrap_or_default();
+        .map(|rows| {
+            chase.add_bars(&rows, time);
+            parse_symbol_klines(&rows)
+        }).unwrap_or_default();
     let (delisting, concurrent_spikes_5m) = match radar {
         Some(radar) => (radar.is_delisting(symbol), Some(radar.market_spike_count_5m())),
         None => (false, None),
     };
 
     Facts {
+        chase: Some(chase),
         volume_multiple: number(&event["volume"]["multiple"]),
         window_turnover: number(&event["volume"]["turnover"]),
         impulse_turnover: kline_stats.impulse_turnover,
@@ -654,7 +661,7 @@ pub fn report(facts: &Facts, up: bool) -> Value {
     let items = assess(facts, up);
     let decision = decide(facts, &items, up);
     let count = |tone| items.iter().filter(|item| item.tone == tone).count();
-    json!({
+    let mut report = json!({
         "items": items,
         "decision": decision,
         "plus": count(Tone::Plus),
@@ -682,7 +689,11 @@ pub fn report(facts: &Facts, up: bool) -> Value {
             "delisting": facts.delisting,
             "concurrentSpikes5m": facts.concurrent_spikes_5m,
         },
-    })
+    });
+    if let Some(evidence) = &facts.chase {
+        crate::chase::apply(&mut report, evidence, up);
+    }
+    report
 }
 
 /// 钉钉消息里的体检摘要；没有体检结果时为空。
@@ -774,6 +785,7 @@ mod tests {
             turnover_24h: Some(1.5e8),
             delisting: false,
             concurrent_spikes_5m: Some(2),
+            chase: None,
         };
         let items = assess(&facts, true);
         let decision = decide(&facts, &items, true);

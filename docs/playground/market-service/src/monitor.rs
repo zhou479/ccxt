@@ -435,6 +435,8 @@ impl Monitor {
             self.rule.seconds, movement.level
         );
         event["kind"] = json!("market-spike");
+        // 先标记版本。异步体检尚未返回或队列满时，也不能降级到旧版手动候选。
+        event["checkupVersion"] = json!("1.1");
         event["forecastDirection"] = json!(movement.forecast(latest));
         event["volume"] = json!(volume);
         if self

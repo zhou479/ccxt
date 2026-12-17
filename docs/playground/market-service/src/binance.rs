@@ -339,8 +339,26 @@ impl Binance {
             return Ok(0.0);
         }
         let mut total = 0.0;
+        self.visit_trades(symbol, start, end, MAX_TRADE_PAGES, |trade| {
+            let (price, quantity) = trade.values()?;
+            total += price * quantity;
+            total.is_finite().then_some(())
+        })
+        .await?;
+        Ok(total)
+    }
+
+    /// 成交额确认和追单体检共用分页逻辑。页数耗尽时不接受截断的窗口。
+    pub(crate) async fn visit_trades(
+        &self,
+        symbol: &str,
+        start: i64,
+        end: i64,
+        pages: usize,
+        mut visit: impl FnMut(&AggregateTrade) -> Option<()>,
+    ) -> Result<(), UpstreamError> {
         let mut from_id = None;
-        for _ in 0..MAX_TRADE_PAGES {
+        for _ in 0..pages {
             let query = match from_id {
                 None => {
                     json!({"symbol": symbol, "startTime": start, "endTime": end - 1, "limit": TRADE_PAGE_SIZE})
@@ -352,20 +370,10 @@ impl Binance {
                 .iter()
                 .filter(|trade| (start..end).contains(&trade.time))
             {
-                let amount = number(&trade.price)
-                    .zip(number(&trade.quantity))
-                    .map(|(p, q)| p * q)
-                    .ok_or(UpstreamError::Unavailable)?;
-                if !amount.is_finite() || amount < 0.0 {
-                    return Err(UpstreamError::Unavailable);
-                }
-                total += amount;
+                visit(trade).ok_or(UpstreamError::Unavailable)?;
             }
             if page.len() < TRADE_PAGE_SIZE || page.last().is_some_and(|last| last.time >= end) {
-                return total
-                    .is_finite()
-                    .then_some(total)
-                    .ok_or(UpstreamError::Unavailable);
+                return Ok(());
             }
             let last = page.last().ok_or(UpstreamError::Unavailable)?;
             if from_id.is_some_and(|previous| last.id < previous) {
@@ -413,17 +421,24 @@ pub fn outbound_proxy() -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct AggregateTrade {
+pub(crate) struct AggregateTrade {
     #[serde(rename = "a")]
-    id: i64,
+    pub id: i64,
     #[serde(rename = "T")]
-    time: i64,
+    pub time: i64,
     #[serde(rename = "p")]
     price: Value,
     #[serde(rename = "q")]
     quantity: Value,
     #[serde(rename = "m")]
-    _buyer_is_maker: bool,
+    pub buyer_is_maker: bool,
+}
+
+impl AggregateTrade {
+    pub fn values(&self) -> Option<(f64, f64)> {
+        let (p, q) = (number(&self.price)?, number(&self.quantity)?);
+        (p > 0. && q > 0. && (p * q).is_finite()).then_some((p, q))
+    }
 }
 
 #[derive(Serialize)]

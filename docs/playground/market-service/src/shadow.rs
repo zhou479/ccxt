@@ -77,6 +77,7 @@ impl Tracker {
             if job.slot > 0 {
                 // 只改变此次市场采样的时间，原告警留在数据库中。延续和反手都相对首次脉冲判断。
                 let mut at = job.event.clone();
+                at["triggerTime"] = at["time"].clone();
                 at["time"] = json!(start);
                 let facts = checkup::gather(&self.binance, Some(self.history.clone()), self.radar.clone(), &at).await;
                 job.event["context"]["checkup"] = recheck(&at, facts);
@@ -129,17 +130,26 @@ fn record(store: &Store, job: &Job, snapshot: Option<Value>) -> Result<()> {
     Ok(())
 }
 
-// 保留触发时的放量倍数、前置涨幅和脉冲区间，更新订单流、OI、ATR、基差、强平和市场环境。
+// 固定触发前基线、前置涨幅和脉冲区间。复查用近 30 秒放量倍数，不延用首次强度。
 // 原始硬否决不会被后续确认覆盖，避免同一告警绕过下架等限制。
 fn recheck(event: &Value, mut facts: checkup::Facts) -> Value {
     let original = &event["context"]["checkup"];
     let base = &original["facts"];
+    if let Some(evidence) = &facts.chase {
+        (facts.volume_multiple, facts.window_turnover) = evidence.recent_volume();
+    }
     facts.pre_move_30m = number(&base["preMove30m"]);
     facts.impulse_high = number(&base["impulseHigh"]);
     facts.impulse_low = number(&base["impulseLow"]);
     let mut next = checkup::report(&facts, number(&event["change"]).unwrap_or_default() > 0.);
     if original["decision"]["action"] == "veto" {
+        // 老版本硬否决也不能在升级后的复查中恢复。
         next["decision"] = original["decision"].clone();
+        if facts.chase.is_some() {
+            next["decision"]["version"] = json!("1.1");
+            next["decision"]["status"] = json!("reject");
+            next["decision"]["label"] = json!("Reject · 此前已放弃本次追单");
+        }
     }
     next
 }
@@ -148,18 +158,31 @@ fn due_jobs(store: &Store, now: i64) -> Result<Vec<Job>> {
     let db = store.db()?;
     db.execute("UPDATE spike_observation SET status='missed',reason='错过采样窗口或首检未完成' WHERE status='waiting' AND due<?",[now-GRACE])?;
     let mut q = db.prepare_cached(
-        "SELECT s.alert,s.slot,s.due,a.event FROM spike_observation s JOIN monitor_alert a ON a.id=s.alert
+        "SELECT s.alert,s.slot,s.due,a.event,
+            (SELECT json_extract(p.snapshot,'$.checkup') FROM spike_observation p
+             WHERE p.alert=s.alert AND p.slot<s.slot AND p.snapshot IS NOT NULL ORDER BY p.slot DESC LIMIT 1)
+        FROM spike_observation s JOIN monitor_alert a ON a.id=s.alert
         WHERE s.status='waiting' AND s.due<=? AND json_extract(a.event,'$.context.checkup.decision.action') IS NOT NULL
         ORDER BY s.due LIMIT 2",
     )?;
     let mut rows = q.query([now])?;
     let mut jobs = Vec::new();
     while let Some(row) = rows.next()? {
+        // 只在复查副本里继承上一时点的峰值与终止决定，跨重启、缺样仍然有效。
+        let mut event: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        let mut previous = event["context"]["checkup"].clone();
+        if let Some(raw) = row.get::<_, Option<String>>(4)? {
+            previous = serde_json::from_str(&raw)?;
+        }
+        event["observedPeak"] = previous["facts"]["chase"]["peak"].clone();
+        if previous["decision"]["status"] == "reject" {
+            event["context"]["checkup"]["decision"] = previous["decision"].clone();
+        }
         jobs.push(Job {
             id: row.get(0)?,
             slot: row.get(1)?,
             due: row.get(2)?,
-            event: serde_json::from_str(&row.get::<_, String>(3)?)?,
+            event,
         });
     }
     Ok(jobs)
@@ -201,7 +224,9 @@ fn snapshot(event: &Value, config: &Config, book: Option<&Value>, start: i64, no
     let checks = desk::evaluate(event, &config.conditions);
     let meets = !config.conditions.enabled || checks.iter().all(|c| c["pass"] == true);
     let age = now - event["time"].as_i64().unwrap_or(now);
-    let active = age <= i64::from(config.conditions.fresh_minutes) * MINUTE;
+    let v11 = check["decision"]["version"] == "1.1";
+    let active = age <= i64::from(config.conditions.fresh_minutes) * MINUTE
+        && (!v11 || crate::chase::fresh(check, now));
     let simulate = |follow: bool| {
         let direction = desk::side_for(number(&event["change"]).unwrap_or_default(), follow);
         let buy = direction.sign() > 0.;
@@ -215,7 +240,12 @@ fn snapshot(event: &Value, config: &Config, book: Option<&Value>, start: i64, no
             Ok(v) => v,
             Err(e) => json!({"reason":e}),
         };
-        let picked = action == if follow { "chase" } else { "fade" };
+        let picked = if v11 {
+            follow && action == "chase" && check["decision"]["status"] == "pass"
+                && check["decision"]["side"] == if buy { "long" } else { "short" }
+        } else {
+            action == if follow { "chase" } else { "fade" }
+        };
         let admitted = picked && active && meets && leg["reason"].is_null() && leg["plan"].is_object();
         leg["admitted"] = json!(admitted);
         leg["side"] = json!(if buy { "long" } else { "short" });
@@ -382,6 +412,8 @@ pub fn timeline(store: &Store, alerts: &[Value]) -> Result<Value> {
                 item["at"] = s["at"].clone();
                 item["latencyMs"] = s["latencyMs"].clone();
                 item["decision"] = s["checkup"]["decision"].clone();
+                item["chaseMetrics"] = facts["chase"].clone();
+                item["baseLabel"] = s["checkup"]["baseDecision"]["label"].clone();
                 item["oi"] = facts["openInterestChange"].clone();
                 item["buy"] = facts["takerBuyShare"].clone();
                 item["chase"] = brief("chase");

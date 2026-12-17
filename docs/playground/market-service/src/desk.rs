@@ -43,7 +43,7 @@ const OI_UP_PERCENT: f64 = 1.0;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Conditions {
-    /// 条件总开关：关掉时只保留硬否决（有效时间照样算）。
+    /// 可选条件总开关。V1.1 追单准入、硬否决与时效始终生效。
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
     /// 告警多少分钟之内算候选。
@@ -60,7 +60,7 @@ pub struct Conditions {
     pub min_turnover_24h: f64,
     /// 排除「跟着大盘走」的告警（体检大盘一项是减分）。
     pub skip_btc_driven: bool,
-    /// 筛选开启时只允许体检建议的方向。硬否决始终有效。
+    /// 旧版告警按建议方向筛选。V1.1 始终只允许通过的顺势方向。
     #[serde(default = "enabled_by_default")]
     pub require_decision: bool,
 }
@@ -288,7 +288,7 @@ pub fn evaluate(event: &Value, conditions: &Conditions) -> Vec<Value> {
             decision["reasons"].as_array().and_then(|r| r.first()).and_then(Value::as_str).unwrap_or("触发一票否决")))),
         Some(action @ ("chase" | "fade")) => checks.push(check("decision", "剧本", true,
             decision["label"].as_str().map_or_else(|| action.to_owned(), str::to_owned))),
-        Some(_) if conditions.require_decision => checks.push(check("decision", "剧本", false,
+        Some(_) if conditions.require_decision || decision["version"] == "1.1" => checks.push(check("decision", "剧本", false,
             format!("{}（要求有明确剧本）", decision["label"].as_str().unwrap_or("观望")))),
         None if conditions.require_decision => checks.push(check("decision", "剧本", false, "这条告警没有剧本结论".into())),
         _ => {}
@@ -363,14 +363,23 @@ pub fn candidates_with(alerts: &[Value], conditions: &Conditions, params: &Order
         if let Some(reason)=alert["missed"].as_str() {
             checks.push(check("refresh","复查",false,reason.to_owned()));
         }
-        let meets = checks.iter().all(|check| check["pass"] == true);
+
         let checkup = &event["context"]["checkup"];
         let decision = &checkup["decision"];
+        let v11 = event["checkupVersion"] == "1.1" || decision["version"] == "1.1";
+        let stale = v11 && decision["status"] == "pass" && !crate::chase::fresh(checkup, now);
+        if stale {
+            checks.push(check("flowAge","成交时效",false,"最近成交已超出 45 秒有效期，请等新体检。".into()));
+        }
+        let meets = checks.iter().all(|check| check["pass"] == true);
         let explicit = matches!(decision["action"].as_str(),Some("chase" | "fade"));
-        let strict = conditions.enabled && conditions.require_decision;
-        let passed = decision["action"] != "veto" && (meets || !conditions.enabled)
-            && (!strict || (explicit && matches!(decision["side"].as_str(),Some("long" | "short"))));
+        // V1.1 反手只做对照，关闭可选筛选也不绕过追单准入。
+        let strict = v11 || (conditions.enabled && conditions.require_decision);
         let change = event["change"].as_f64().unwrap_or(0.0);
+        let chase_ok = !v11 || (decision["status"] == "pass" && decision["action"] == "chase"
+            && decision["side"] == side_name(side_for(change, true)) && alert["missed"].is_null() && !stale);
+        let passed = chase_ok && decision["action"] != "veto" && (meets || !conditions.enabled)
+            && (!strict || (explicit && matches!(decision["side"].as_str(),Some("long" | "short"))));
         let price = event["price"].as_f64().unwrap_or(0.0);
         let calc_for = |follow: bool| calc(params, &checkup["facts"], price, side_for(change, follow), follow);
         let mut calcs = serde_json::Map::new();
@@ -394,6 +403,8 @@ pub fn candidates_with(alerts: &[Value], conditions: &Conditions, params: &Order
             "minus": checkup["minus"],
             "items": checkup["items"],
             "decision": decision,
+            "stale": stale,
+            "baseLabel": checkup["baseDecision"]["label"],
             "requiredSide": if strict {decision["side"].clone()} else {Value::Null},
             "facts": checkup["facts"],
             "calc": calcs,
@@ -657,6 +668,18 @@ mod tests {
     fn checkup(plus: u32, minus: u32, market: &str, funding: f64, turnover: f64, oi: f64) -> Value {
         json!({"plus": plus, "minus": minus, "items": [{"key": "market", "tone": market}],
             "facts": {"fundingRate": funding, "turnover24h": turnover, "openInterestChange": oi, "btcChange": 0.6}})
+    }
+
+    #[test]
+    fn v11_pending_check_is_not_a_manual_candidate_even_with_filters_off() {
+        let conditions = Conditions { enabled: false, require_decision: false, ..Conditions::default() };
+        let mut row = alert("pending", "X", 0, 2., Value::Null);
+        row["event"]["checkupVersion"] = json!("1.1");
+        for context in [Value::Null, json!("queue-skipped")] {
+            row["event"]["context"] = context;
+            let result = candidates(std::slice::from_ref(&row), &conditions, 100 * MINUTE);
+            assert_eq!(result[0]["passed"], false);
+        }
     }
 
     #[test]

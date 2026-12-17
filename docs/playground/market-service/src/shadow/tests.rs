@@ -276,3 +276,80 @@ fn persisted_job_resumes_at_original_price_and_does_not_rewrite_after_stop() {
     drop(db);
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn v11_wait_can_pass_on_new_volume_but_only_while_fresh_and_only_for_chase() {
+    let mut e = signal();
+    let mut config = Config::default();
+    config.conditions.enabled = false;
+    config.conditions.require_decision = false;
+    let initial = Facts {
+        volume_multiple: Some(3.),
+        chase: Some(crate::chase::tests::recheck_sample()),
+        ..facts()
+    };
+    e["context"]["checkup"] = checkup::report(&initial, true);
+    let candidate = |event: &Value, now, missed: Value| {
+        let alerts = [json!({"id":"a","event":event,"missed":missed})];
+        desk::candidates_with(&alerts, &config.conditions, &config.order, now).remove(0)
+    };
+    assert_eq!(e["context"]["checkup"]["decision"]["status"], "wait");
+    assert_eq!(candidate(&e, 101_000, Value::Null)["passed"], false);
+    e["context"]["checkup"] = recheck(&e, initial);
+    assert_eq!(e["context"]["checkup"]["decision"]["status"], "pass");
+    let row = candidate(&e, 102_000, Value::Null);
+    assert_eq!(row["requiredSide"], "long");
+    assert_eq!(row["passed"], true);
+    assert_eq!(candidate(&e, 102_000, json!("缺样"))["passed"], false);
+    assert_eq!(candidate(&e, 145_000, Value::Null)["passed"], false);
+    let s = snapshot(&e, &config, Some(&book()), 101_000, 102_000);
+    assert_eq!(s["chase"]["admitted"], true);
+    assert_eq!(s["fade"]["admitted"], false);
+    assert!(s["fade"]["plan"].is_object());
+    assert_eq!(
+        snapshot(&e, &config, Some(&book()), 101_000, 145_000)["chase"]["admitted"],
+        false
+    );
+}
+
+#[test]
+fn v11_rejection_survives_missing_slot_and_new_strong_flow() {
+    let store = setup();
+    let mut e = signal();
+    let fresh = Facts {
+        chase: Some(crate::chase::tests::recheck_sample()),
+        ..facts()
+    };
+    e["context"]["checkup"] = recheck(
+        &e,
+        Facts {
+            delisting: true,
+            ..fresh.clone()
+        },
+    );
+    let s = snapshot(&e, &Config::default(), Some(&book()), 101_000, 102_000);
+    store
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE spike_observation SET status='pending',snapshot=? WHERE alert='a' AND slot=30",
+            [s.to_string()],
+        )
+        .unwrap();
+    let job = due_jobs(&store, 181_000).unwrap().remove(0);
+    assert_eq!(job.slot, 180);
+    assert_eq!(job.event["observedPeak"], s["checkup"]["facts"]["chase"]["peak"]);
+    let latest = recheck(&job.event, fresh);
+    assert_eq!(latest["baseDecision"]["action"], "chase");
+    assert_eq!(latest["decision"]["status"], "reject");
+    assert_eq!(latest["decision"]["setup"], "hard_veto");
+    let stats = json!(summary::build(&store.db().unwrap(), None).unwrap());
+    assert_eq!(
+        stats["comparisons"]["T+030s V1.1 reject · 对照 chase/long"]["samples"],
+        1
+    );
+    assert_eq!(
+        timeline(&store, &store.recent_alerts(0).unwrap()).unwrap()["a"][1]["chaseMetrics"]["flow"]["groups"],
+        30
+    );
+}

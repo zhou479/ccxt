@@ -1,6 +1,6 @@
 // 「策略」页签（参考 arb-bot 的策略页）：一张表列出最近的告警（同一个币 15 分钟内连续的合成一行），
 // 每行除了告警数字和体检，还有「条件」（候选条件过没过）和「追 / 反」（后台预检能不能下单）。
-// 候选条件有总开关：开着时表里显示有效时间内的全部候选，通过条件才可下单；关掉时显示全部告警，硬否决仍有效。
+// 候选条件有总开关：开着时表里显示有效时间内的全部候选，通过条件才可下单；关掉时显示全部告警，V1.1 顺势准入和硬否决仍有效。
 // 左边表格只放价格对比和状态（告警价、现价、告警后涨跌；状态 ✓ 预检 / ✗ 预检）；右边常驻「开仓计划」栏（参考 arb-bot，跟着页面滚动时贴在顶栏下面），点一行在这里看详情，
 // 再点同一行、点「✕」或按 Esc 取消选中。详情栏里：关键数字 → 候选条件 → 选方向（追 / 反）→ 预检和下单计划 → 下单 → 告警和体检分析 → 走势和盘口 → 持币集中度（点了才查）。
 // 判断都在后端（src/desk.rs），这里只排版。条件和参数的表单只画一次，自动刷新不会冲掉正在输入的内容。
@@ -49,7 +49,7 @@ const skeleton = () => html`
       <button type="button" class="btn small" id="desk-toggle" disabled>候选条件</button>
       <span id="desk-conditions" class="controls">
         ${CONDITIONS.map(([key, label, unit, help]) => html`<label title="${help}">${label} <input class="mini" data-field="${key}" inputmode="decimal" aria-label="${help}"> ${unit}</label>`)}
-        <label><input type="checkbox" data-field="requireDecision"> 只按体检方向</label>
+        <label><input type="checkbox" data-field="requireDecision"> 旧版只按体检方向</label>
         <label><input type="checkbox" data-field="requireOiUp"> 顺势增仓 ≥ 1%</label>
         <label><input type="checkbox" data-field="skipBtcDriven"> 排除跟大盘走的</label>
       </span>
@@ -149,10 +149,10 @@ function statusView(candidate, trading) {
 function rowView({ group, candidate }, trading) {
   const series = state.data?.shadow?.[group.records[0].id] ?? [];
   const verdict = candidate?.decision ?? series.findLast((s) => s.decision)?.decision;
-  const invalid = verdict?.side && candidate.calc?.[verdict.side]?.problem;
+  const invalid = verdict?.side && candidate?.calc?.[verdict.side]?.problem;
   return html`<tr class="alert-tr${state.selected === group.id ? " open" : ""}${candidate ? "" : " dim"}" data-action="select" data-id="${group.id}">
     ${alertCells(group, state.data?.prices)}
-    <td>${candidate?.missed ? "复查缺样" : invalid ? html`<span class="tag warn" title="${invalid}">结构失效</span>` : verdict?.label ?? "—"}</td><td>${statusView(candidate, trading)}</td>
+    <td>${candidate?.missed ? "复查缺样" : candidate?.stale ? "等新体检" : invalid ? html`<span class="tag warn" title="${invalid}">结构失效</span>` : verdict?.label ?? "—"}</td><td>${statusView(candidate, trading)}</td>
   </tr>`;
 }
 
@@ -235,6 +235,25 @@ function estimateView(candidate, side) {
     </div>`;
 }
 
+/** 实时体检和影子快照使用相同口径，旧样本没有此段。 */
+function chaseView(metrics, baseLabel) {
+  if (!metrics) return "";
+  const f = metrics.flow;
+  const ratio = (n) => n == null ? "—" : fixed(100 * n, 1) + "%";
+  return html`<div class="confirm-box">
+    <strong>V1.1 追单体检 · ${metrics.stage ?? "等待有效成交"}</strong>
+    ${baseLabel ? html`<p class="muted">基础剧本 · ${baseLabel}</p>` : ""}
+    ${metrics.recentMultiple == null ? "" : html`<p>触发时 ${fixed(metrics.triggerMultiple, 1)} 倍 · 近 30 秒 ${fixed(metrics.recentMultiple, 1)} 倍（复查用）</p>`}
+    ${metrics.closedMinuteTrades != null ? html`<p>上一完整分钟 ${metrics.closedMinuteTrades} 笔${metrics.countMultiple == null ? "" : " · 近期中位数的 " + fixed(metrics.countMultiple, 1) + " 倍"}</p>` : ""}
+    ${f ? html`<p>近 30 秒 · ${f.groups} 组聚合成交 · 活跃 ${f.activeSeconds} 秒 · 最大单组占 ${ratio(f.topShare)}</p>
+      <p>平均 ${fixed(f.groupsPerSecond, 1)} 组/秒 · 末 10 秒 ${fixed(f.tailGroupsPerSecond, 1)} 组/秒</p>
+      <p>CVD 净额 ${fixed(f.cvd?.at(-1), 0)} USDT · 斜率 ${fixed(f.slope, 1)} USDT/s</p>
+      <p class="${metrics.divergence ? "down" : ""}">末 10 秒 · 价格 ${percent(f.tailPricePct)} · 净主动买额 ${fixed(f.tailDelta, 0)} USDT${metrics.divergence ? " · 背离" : ""}</p>
+      ${metrics.progress == null ? "" : html`<p>当前幅度为初始脉冲的 ${fixed(metrics.progress, 2)} 倍 · 相对已观测峰值回吐 ${ratio(metrics.pullback)}</p>`}
+      <p class="muted">末笔 ${ago(f.lastAt)} · 正值为主动买入占优，负值为主动卖出占优。</p>` : html`<p class="muted">${metrics.missing ?? "成交缺样"}</p>`}
+  </div>`;
+}
+
 function orderView(candidate) {
   const trading = state.data.trading;
   const follow = sideFor(candidate.change, true);
@@ -248,9 +267,11 @@ function orderView(candidate) {
     : !permitted(state.side) ? "当前方向未通过策略条件，仅供测算。"
     : state.dirty ? "下单参数改了还没保存，先保存。" : "";
   return html`
-    <h3 class="panel-title">${candidate.missed ? "上次有效体检" : candidate.slot ? "最近复查" : "告警时"} · ${candidate.decision?.label ?? "暂无体检结论"}</h3>
+    <h3 class="panel-title">${candidate.missed || candidate.stale ? "上次有效体检" : candidate.slot ? "最近复查" : "告警时"} · ${candidate.decision?.label ?? "暂无体检结论"}</h3>
     ${candidate.missed ? html`<div class="notice warn">${candidate.missed}，下方为历史判断。</div>` : ""}
     ${(candidate.decision?.reasons ?? []).map((reason) => html`<p class="muted">${reason}</p>`)}
+    ${candidate.stale ? html`<div class="notice warn">上次通过已失效，等待新的成交样本。</div>` : ""}
+    ${chaseView(candidate.facts?.chase, candidate.baseLabel)}
     ${estimateView(candidate,viewSide)}
     <h3 class="panel-title">候选条件 ${candidate.meets ? html`<span class="tag up">全部满足</span>` : html`<span class="tag down">有不满足的</span>`}
       ${conditionsOn() ? "" : html`<span class="muted">条件开关关着，只作参考</span>`}</h3>
@@ -264,7 +285,7 @@ function orderView(candidate) {
       </span>
       ${state.side && trading.enabled && permitted(state.side) ? html`<button type="button" class="btn small" data-action="preview" ${state.busy || state.dirty ? "disabled" : ""}>${state.busy && !state.plan ? "正在预检…" : "重新预检"}</button>` : ""}
     </div>
-    ${!state.side ? html`<p class="muted">上方为参考测算。选方向可切换追单或反手，符合条件时再进行盘口预检。</p>` : ""}
+    ${!state.side || candidate.decision?.version === "1.1" ? html`<p class="muted">${candidate.decision?.version === "1.1" ? "仅 Pass 的顺势方向可预检。反手只作影子对照，关闭候选条件也不放行。" : "上方为参考测算。选方向可切换追单或反手，符合条件时再进行盘口预检。"}</p>` : ""}
     ${state.side && trading.enabled && !state.plan && !state.planError && precheck
       ? html`<p class="muted">后台预检（${ago(precheck.at)}）：${precheck.ok ? "能下单" : precheck.reason}</p>` : ""}
     ${state.planError ? html`<div class="notice error">预检不过：${state.planError}</div>` : ""}
@@ -306,6 +327,7 @@ function shadowView(series) {
       ${selected.reason ? html`<div class="notice warn">${selected.reason}</div>` : ""}
       ${selected.decision ? html`<p>${selected.decision.label} · OI ${percent(selected.oi)} · 主动买入 ${selected.buy == null ? "—" : fixed(100 * selected.buy,1)+"%"}</p>
         <p class="muted">${selected.decision.reasons?.[0]}</p>` : ""}
+      ${chaseView(selected.chaseMetrics, selected.baseLabel)}
       ${path("chase")}${path("fade")}
       ${selected.latencyMs != null ? html`<p class="muted">实际采样在告警后 ${fixed(selected.latencyMs / 1000, 1)} 秒。</p>` : ""}
       <p class="muted">公开盘口模拟，含预估手续费和滑点，不含资金费。追与反独立对照，不下单。切换时点只影响复盘。</p>

@@ -188,6 +188,7 @@ export function alertSummaryView(group, now = Date.now()) {
   return html`${group.records.length > 1 ? chainView(group, now) : ""}
     <p class="muted num">${fixed(event.previous, 8)} → ${fixed(event.price, 8)} USDT · ${event.seconds} 秒内 · ${event.level} 级 ·
       窗口成交额 ${amount(checkup?.facts?.windowTurnover)}，是平时的 ${fixed(event.volume?.multiple, 1)} 倍</p>
+    ${checkup?.decision?.version === "1.1" ? html`<p><strong>首检 · ${checkup.decision.label}</strong> · ${checkup.decision.reasons?.[0]}</p>` : ""}
     ${checkup ? html`${checkupItemsView(checkup.items)}
       <p class="muted">${checkup.plus} 项加分 · ${checkup.minus} 项减分。体检按「顺着异动方向」判断，经验规则，还没用历史数据检验，不构成下单建议。</p>`
       : html`<p class="muted">${result.kind === "pending" ? "正在体检，通常 10 秒内完成…"

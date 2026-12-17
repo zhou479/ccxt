@@ -620,6 +620,7 @@ fn compact_checkup(checkup: &Value) -> Option<Value> {
         "minus": checkup["minus"],
         "tones": tones,
         "decision": checkup["decision"],
+        "baseDecision": checkup["baseDecision"],
         "facts": checkup["facts"],
     }))
 }

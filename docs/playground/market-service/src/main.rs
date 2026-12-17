@@ -1,5 +1,6 @@
 mod archive;
 mod binance;
+mod chase;
 mod checkup;
 mod coin;
 mod coins;

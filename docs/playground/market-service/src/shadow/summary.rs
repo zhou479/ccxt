@@ -75,6 +75,14 @@ pub fn build(db: &Connection, since: Option<i64>) -> Result<Summary> {
         let s: Value = serde_json::from_str(&raw)?;
         let outcome: Value = serde_json::from_str(&row.get::<_, Option<String>>(4)?.unwrap_or_else(|| "null".into()))?;
         let action = s["checkup"]["decision"]["action"].as_str().unwrap_or("skip");
+        let decision = &s["checkup"]["decision"];
+        let version = if decision["version"] == "1.1" { "V1.1 " } else { "" };
+        let signal = decision["status"].as_str().unwrap_or(action);
+        let filtered = if !version.is_empty() && signal != "pass" && s["checkup"]["baseDecision"]["action"] == "chase" {
+            "（基础顺势）"
+        } else {
+            ""
+        };
         for name in ["chase", "fade"] {
             let leg = &s[name];
             let picked = leg["admitted"] == true;
@@ -86,12 +94,12 @@ pub fn build(db: &Connection, since: Option<i64>) -> Result<Summary> {
             } else {
                 "对照"
             };
-            let key = format!("T+{slot:03}s {action} · {group} {name}/{side}");
+            let key = format!("T+{slot:03}s {version}{signal}{filtered} · {group} {name}/{side}");
             summary.comparisons.entry(key).or_default().add(&outcome[name]);
             if picked && !chosen {
                 summary
                     .first
-                    .entry(format!("{name}/{side}"))
+                    .entry(format!("{version}{name}/{side}"))
                     .or_default()
                     .add(&outcome[name]);
                 chosen = true;
