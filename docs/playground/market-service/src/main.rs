@@ -202,7 +202,7 @@ async fn run() -> store::Result<()> {
     }
     let draining = trader.clone();
     let app = routes::router(
-        binance.clone(), store.clone(), notifier.clone(), trader.clone(), signals.clone(), dataset, radar, desk, token, Arc::clone(&health),
+        binance.clone(), store.clone(), notifier.clone(), trader.clone(), signals.clone(), dataset, radar.clone(), desk, token, Arc::clone(&health),
         history.clone(),
     )?;
     if let Some(trader) = trader {
@@ -218,9 +218,24 @@ async fn run() -> store::Result<()> {
         }));
     }
     if let Some(store) = store.clone() {
-        let (binance, notifier, history, streams, stop) = (Arc::clone(&binance), Arc::clone(&notifier), history.clone(), Arc::clone(&streams), stopped.clone());
+        let (binance, notifier, history, radar, streams, stop) = (
+            Arc::clone(&binance),
+            Arc::clone(&notifier),
+            history.clone(),
+            radar.clone(),
+            Arc::clone(&streams),
+            stopped.clone(),
+        );
         tasks.push(health::supervise(Arc::clone(&health), "异动监控", stopped.clone(), move || {
-            monitor::supervise(Arc::clone(&store), Arc::clone(&binance), Arc::clone(&notifier), history.clone(), Arc::clone(&streams), stop.clone())
+            monitor::supervise(
+                Arc::clone(&store),
+                Arc::clone(&binance),
+                Arc::clone(&notifier),
+                history.clone(),
+                radar.clone(),
+                Arc::clone(&streams),
+                stop.clone(),
+            )
         }));
     }
     writeln!(

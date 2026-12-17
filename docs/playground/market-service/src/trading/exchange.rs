@@ -58,9 +58,13 @@ pub(super) struct OrderFailure {
 pub(super) fn classify(error: &ccxt_pro::ExchangeError) -> OrderFailure {
     let message = error.message.to_ascii_lowercase();
     let network = error.is("NetworkError") && !error.is("RateLimitExceeded") && !error.is("DDoSProtection");
+    // -1006/-1007 明确表示结果未知。未知错误和断线也先按订单号核对，不据此重发。
+    let code = message.find('{').and_then(|start| serde_json::from_str::<Value>(&message[start..]).ok())
+        .and_then(|body| body["code"].as_i64());
     let unknown = network
         || error.kind == "BadResponse"
-        || message.contains("-1007")
+        || matches!(code, Some(-1000 | -1001 | -1006 | -1007))
+        || (code.is_none() && message.contains("-1007"))
         || message.contains("execution status unknown")
         || message.contains("unknown error, please check your request");
     OrderFailure { message: readable(error), unknown }
@@ -213,13 +217,23 @@ pub(super) fn final_execution(order: &Value) -> Option<Option<Execution>> {
     }
 }
 
-/// 交易所里这个方向现在的持仓，按成交处理（数量和开仓均价）。没有持仓或读不到时为 None。
-pub(super) async fn position_execution(core: &mut BinanceusdmCore, trade: &Trade) -> Option<Execution> {
+/// 只有成功读到空仓才返回 Ok(None)。网络异常、持仓缺均价都必须留在待核对状态。
+pub(super) async fn position_execution(core: &mut BinanceusdmCore, trade: &Trade) -> TradeResult<Option<Execution>> {
     let side = if trade.hedged { trade.side.position_side() } else { "BOTH" };
-    let rows = position_rows(core, &trade.symbol).await.ok()?;
-    let amount = position_value(&rows, &trade.symbol, side, "positionAmt").abs();
-    let entry = position_value(&rows, &trade.symbol, side, "entryPrice");
-    (amount > 0.0 && entry > 0.0).then_some(Execution { filled: amount, quote: amount * entry })
+    let rows = position_rows(core, &trade.symbol).await?;
+    execution_from_position(&rows, &trade.symbol, side)
+}
+
+pub(super) fn execution_from_position(rows: &[Value], symbol: &str, side: &str) -> TradeResult<Option<Execution>> {
+    let amount = position_value(rows, symbol, side, "positionAmt").abs();
+    if amount == 0.0 {
+        return Ok(None);
+    }
+    let entry = position_value(rows, symbol, side, "entryPrice");
+    if entry <= 0.0 || !(entry * amount).is_finite() {
+        return Err(format!("{symbol} 有持仓但无法确认开仓均价。"));
+    }
+    Ok(Some(Execution { filled: amount, quote: amount * entry }))
 }
 
 /// 回读核对开仓 / 平仓单：类型、有效方式、方向、持仓方向和限价都要是自己下的那样。
@@ -299,12 +313,35 @@ pub(super) async fn cancel_trigger(core: &mut BinanceusdmCore, trade: &mut Trade
     }
 }
 
+/// 空数组可以表示无仓。坏行、重复行及方向冲突不能退化成零仓位。
+pub(super) fn validate_positions(rows: &[Value]) -> TradeResult<()> {
+    let mut seen = HashSet::new();
+    for row in rows {
+        let symbol = row["symbol"].as_str().filter(|s| !s.is_empty()).ok_or("持仓缺少币种。")?;
+        let amount = number(&row["positionAmt"]).ok_or("持仓数量无效。")?;
+        let side = row["positionSide"].as_str().unwrap_or_default();
+        if !matches!((side, amount), ("BOTH", _) | ("LONG", 0.0..) | ("SHORT", ..=0.0)) {
+            return Err(format!("{symbol} 持仓方向或数量无效。"));
+        }
+        if !seen.insert((symbol, side)) {
+            return Err(format!("{symbol} {side} 持仓记录重复。"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn position_rows(core: &mut BinanceusdmCore, symbol: &str) -> TradeResult<Vec<Value>> {
     let rows = typed(core
         .fapi_private_v3_get_position_risk(&[ExchangeValue::from_json(&json!({"symbol": symbol}))])).await?
         .to_json();
     match rows {
-        Value::Array(rows) => Ok(rows),
+        Value::Array(rows) => {
+            validate_positions(&rows)?;
+            if rows.iter().any(|row| row["symbol"] != symbol) {
+                return Err("持仓返回的币种与查询不符。".into());
+            }
+            Ok(rows)
+        }
         _ => Err("无法解析持仓数据。".into()),
     }
 }

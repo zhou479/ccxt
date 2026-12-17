@@ -8,6 +8,7 @@ use crate::trading::Side;
 #[serde(rename_all = "camelCase")]
 struct DeskOrder {
     symbol: String,
+    alert_id: String,
     side: Side,
     account_revision: String,
     #[serde(default)]
@@ -77,7 +78,7 @@ pub(super) async fn desk_preview(
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
-    match desk.preview(&order.symbol, order.side, revision).await {
+    match desk.preview(&order.symbol, &order.alert_id, order.side, revision).await {
         Ok(plan) => no_store(Json(json!({"plan": plan})).into_response()),
         Err(message) => trade_error(StatusCode::UNPROCESSABLE_ENTITY, &message),
     }
@@ -95,7 +96,7 @@ pub(super) async fn desk_submit(
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
-    match detached(async move { desk.submit(&order.symbol, order.side, revision, order.confirm.as_deref()).await }).await {
+    match detached(async move { desk.submit(&order.symbol, &order.alert_id, order.side, revision, order.confirm.as_deref()).await }).await {
         Ok(result) => trading_response(result),
         Err(response) => response,
     }

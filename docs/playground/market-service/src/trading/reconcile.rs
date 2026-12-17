@@ -2,7 +2,49 @@
 
 use super::*;
 
+/// 所有开仓入口共用同一份判定。warning 可以放行，缺失、过期、解析失败均不可放行。
+pub(super) fn needs_refresh(report: &Value, now: i64) -> bool {
+    !report["error"].is_null()
+        || report["time"].as_i64().is_none_or(|time| !(0..=3 * RECONCILE_INTERVAL_MS).contains(&now.saturating_sub(time)))
+        || report["issues"].as_array().is_none_or(|issues| {
+            report["ok"] != issues.is_empty()
+                || issues.iter().any(|issue| !matches!(issue["level"].as_str(), Some("critical" | "warning")))
+        })
+}
+
+pub(super) fn entry_block(report: &Value, now: i64) -> Option<String> {
+    if !report["error"].is_null() {
+        return Some("对账失败，暂停开新仓，等待重新对账成功。".into());
+    }
+    if needs_refresh(report, now) {
+        return Some("尚无有效的近期对账结果，暂停开新仓，等待重新对账。".into());
+    }
+    report["issues"].as_array()?.iter().find(|issue| issue["level"] == "critical")
+        .map(|issue| format!("对账发现严重问题，暂停开新仓：{}", issue["message"].as_str().unwrap_or("请核对交易所持仓。")))
+}
+
 impl Trader {
+    /// 调用方持有账户写锁或交易所客户端锁，不能让旧快照给新账户或新仓位放行。
+    pub(super) async fn invalidate_reconciliation(&self) {
+        *self.reconciliation.lock().await = Value::Null;
+        *self.last_reconcile.lock().await = 0;
+    }
+
+    fn active_for_reconciliation(&self, account: &Account) -> TradeResult<Vec<Trade>> {
+        let rows = self.store.active_trades().map_err(|_| "无法读取进行中的交易。")?;
+        let mut trades = Vec::new();
+        for row in rows {
+            let trade: Trade = serde_json::from_value(row).map_err(|_| "进行中的交易记录格式无效。")?;
+            if !trade.is_active() || trade.amount <= 0.0 || trade.symbol.is_empty() {
+                return Err("进行中的交易记录状态、数量或币种无效。".into());
+            }
+            if trade.mode == account.settings.mode && account.matches_key(trade.account_fingerprint.as_deref()) {
+                trades.push(trade);
+            }
+        }
+        Ok(trades)
+    }
+
     pub(super) async fn reconcile_if_due(&self) {
         {
             let mut last = self.last_reconcile.lock().await;
@@ -16,7 +58,6 @@ impl Trader {
 
     /// 对账：比对本地进行中的交易和币安的持仓、挂单、条件单；新出现的问题发钉钉提醒。
     /// 只读，不占交易台的锁（交易所请求本来就按客户端锁排队），免得每分钟让下单碰上「正忙」。
-    /// 刚开仓的交易有 30 秒宽限，不会因为保护单还没挂上而误报。
     pub(super) async fn reconcile(&self) {
         let account = self.account.read().await;
         self.reconcile_locked(&account).await;
@@ -28,35 +69,36 @@ impl Trader {
             *self.reconciliation.lock().await = Value::Null;
             return;
         };
-        let trades: Vec<Trade> = self
-            .store
-            .active_trades()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|row| serde_json::from_value::<Trade>(row).ok())
-            .filter(|trade| trade.mode == account.settings.mode && account.matches_key(trade.account_fingerprint.as_deref()))
-            .collect();
+        // 先拿交易所锁，再读取本地交易，直到发布结果才释放，避免拿下单前的记录比对下单后的仓位。
         let mut core = exchange.lock().await;
         let all = || [ExchangeValue::from_json(&json!({}))];
         let fetched = async {
+            let trades = self.active_for_reconciliation(account)?;
             let positions = typed(core.fapi_private_v3_get_position_risk(&all())).await?.to_json();
             let orders = typed(core.fapi_private_get_open_orders(&all())).await?.to_json();
             let algos = typed(core.fapi_private_get_open_algo_orders(&all())).await?.to_json();
-            Ok::<_, String>((positions, orders, algos))
-        }
-        .await;
-        drop(core);
-        let now = now_ms();
-        let (issues, report) = match fetched {
-            Ok((Value::Array(positions), Value::Array(orders), Value::Array(algos))) => {
-                let issues = guard::reconcile(&trades, &positions, &orders, &algos, now);
-                let report = guard::report(now, &issues, None);
-                (issues, report)
+            let (Value::Array(positions), Value::Array(orders), Value::Array(algos)) = (positions, orders, algos) else {
+                return Err("无法解析币安返回的持仓或挂单。".to_owned());
+            };
+            validate_positions(&positions)?;
+            if orders.iter().chain(&algos).any(|row| row["symbol"].as_str().is_none_or(str::is_empty)
+                || !matches!(row["positionSide"].as_str(), Some("LONG" | "SHORT" | "BOTH"))) {
+                return Err("无法确认挂单的币种或持仓方向。".to_owned());
             }
-            Ok(_) => (Vec::new(), guard::report(now, &[], Some("无法解析币安返回的持仓或挂单。"))),
-            Err(error) => (Vec::new(), guard::report(now, &[], Some(&format!("对账失败：{error}")))),
+            Ok(guard::reconcile(&trades, &positions, &orders, &algos))
+        }.await;
+        let now = now_ms();
+        let issues = match fetched {
+            Ok(issues) => issues,
+            Err(error) => {
+                *self.reconciliation.lock().await = guard::report(now, &[], Some(&format!("对账失败：{error}")));
+                if self.notified.lock().await.insert("reconcile-error".into()) {
+                    self.notify("【交易保护】对账失败", vec!["已暂停新开仓，请检查服务和交易所持仓。".into()], format!("reconcile-error:{now}"));
+                }
+                return;
+            }
         };
-        *self.reconciliation.lock().await = report;
+        *self.reconciliation.lock().await = guard::report(now, &issues, None);
         let mut notified = self.notified.lock().await;
         let current: HashSet<String> = issues.iter().map(guard::Issue::key).collect();
         let fresh: Vec<&guard::Issue> = issues.iter().filter(|issue| !notified.contains(&issue.key())).collect();
@@ -214,5 +256,21 @@ impl Trader {
         if changed {
             let _ = self.save(&trade);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broken_active_trade_cannot_be_silently_skipped() {
+        let store = Arc::new(Store::open_memory().unwrap());
+        let settings = Settings::from_lookup(|_| None);
+        let trader = Trader::new(settings, Arc::clone(&store), Arc::new(Binance::new()), Arc::new(Notifier::new().unwrap()));
+        let account = trader.account.try_read().unwrap();
+        assert!(trader.active_for_reconciliation(&account).unwrap().is_empty());
+        store.save_trade(&json!({"id":"broken","symbol":"BTCUSDT","status":"open","openedAt":0})).unwrap();
+        assert!(trader.active_for_reconciliation(&account).is_err());
     }
 }

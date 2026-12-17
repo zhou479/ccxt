@@ -46,7 +46,7 @@ impl Trader {
         let Some(exchange) = &account.exchange else {
             return Err("交易未开启。".into());
         };
-        let Plan { unified, tick, shared_leverage, amount, expected_price, .. } = plan;
+        let shared_leverage = plan.shared_leverage;
 
         let mut core = exchange.lock().await;
         let cached = account.cached_setup(&intent.symbol).await;
@@ -85,16 +85,23 @@ impl Trader {
             )
             .await;
 
-        // 刚改过逐仓/杠杆，或 prepare 里的盘口已超过 500ms 时再拉一次买一卖一；缓存全命中时直接复用新鲜报价，省一次往返。
-        let (quote, quoted_at) = if !need_isolated && !need_leverage && now_ms() - plan.quoted_at < FRESH_PLAN_QUOTE_MS {
-            (plan.quote, plan.quoted_at)
-        } else {
-            (book_quote(&mut core, &intent.symbol).await?, now_ms())
-        };
-        let buy = intent.side.entry() == "buy";
-        let reference = if buy { quote.ask } else { quote.bid };
-        let limit = protected_price(buy, quote, settings.max_slippage_percent, tick);
+        // 报价变动时整体重算深度、结构位和风险预算，不能拿旧数量配新报价。
+        let plan = if need_isolated || need_leverage || now_ms() - plan.quoted_at >= FRESH_PLAN_QUOTE_MS {
+            let market = ensure_market(&mut core, &plan.unified).await?;
+            Self::quote_plan(&mut core, settings, &intent, plan.unified, &market, shared_leverage).await?
+        } else { plan };
+        let Plan { unified, tick, amount, expected_price, quote, quoted_at, limit, stop, target, .. } = plan;
+        let reference = if intent.side == Side::Long {quote.ask} else {quote.bid};
+        let dynamic = intent.options.structure.is_some();
 
+        // 预检和发单之间可能有一轮后台对账。此处持有交易所锁，最后核实一次，再作废旧快照。
+        {
+            let report = self.reconciliation.lock().await;
+            if let Some(reason) = reconcile::entry_block(&report, now_ms()) {
+                return Err(reason);
+            }
+        }
+        self.invalidate_reconciliation().await;
         let now = now_ms();
         let mut trade = Trade {
             id: Uuid::new_v4().to_string(),
@@ -112,10 +119,11 @@ impl Trader {
             notional: amount * reference,
             leverage: intent.leverage,
             entry_price: None,
-            stop_loss: None,
-            take_profit: None,
-            stop_loss_percent: intent.stop_loss_percent,
-            take_profit_percent: intent.take_profit_percent,
+            // 动态计划将绝对价格持久化。成交或重启后不能把告警距离平移到新价格。
+            stop_loss: dynamic.then_some(expected_price * (1.0 - intent.side.sign() * stop / 100.0)),
+            take_profit: dynamic.then_some(expected_price * (1.0 + intent.side.sign() * target / 100.0)),
+            stop_loss_percent: stop,
+            take_profit_percent: target,
             deadline: now + intent.max_hold_seconds as i64 * 1_000,
             status: "opening".into(),
             opened_at: now,
@@ -131,6 +139,8 @@ impl Trader {
             excluded: false,
             verification: None,
             exit_seen_at: None,
+            breakeven_1r: intent.options.breakeven_1r,
+            breakeven_moved: false,
         };
         // 订单号先写进交易记录再发单：结果未知或服务中途重启时，都能按它查回这张单。
         let client_id = client_order_id("pg");
@@ -267,7 +277,6 @@ impl Trader {
 
         let mut core = exchange.lock().await;
         let market = ensure_market(&mut core, &unified).await?;
-        let tick = price_tick(&market).ok_or_else(|| format!("无法读取 {unified} 的价格精度。"))?;
         // 后台预检 5 分钟内确认过双向持仓就不再查；用户刚点完预览马上点下单（60 秒内）也复用，省一次权重 30 的往返。
         let hedge_ttl = if reconcile { SUBMIT_HEDGE_CACHE_MS } else { HEDGE_CHECK_MS };
         let hedge_fresh = self.hedge_checked.lock().await
@@ -298,46 +307,62 @@ impl Trader {
             || position_value(&positions, &intent.symbol, opposite, "positionAmt").abs() > 0.0
             || opposite_orders;
 
-        let quote = book_quote(&mut core, &intent.symbol).await?;
+        Self::quote_plan(&mut core, settings, intent, unified, &market, shared_leverage).await
+    }
+
+    async fn quote_plan(core: &mut BinanceusdmCore, settings: &Settings, intent: &OrderIntent, unified: String,
+        market: &Value, shared_leverage: bool) -> TradeResult<Plan> {
+        let tick = price_tick(market).ok_or_else(|| format!("无法读取 {unified} 的价格精度。"))?;
+        let funds = available_usdt(core).await;
+        let quote = book_quote(core, &intent.symbol).await?;
         let quoted_at = now_ms();
-        let buy = intent.side.entry() == "buy";
+        let buy = intent.side == Side::Long;
         let reference = if buy { quote.ask } else { quote.bid };
-        let amount = order_amount(&core, &unified, &market, intent.notional, reference)?;
         let limit = protected_price(buy, quote, settings.max_slippage_percent, tick);
-        let book = order_book(&mut core, &intent.symbol).await?;
+        let book = order_book(core, &intent.symbol).await?;
         let levels = if buy { &book.asks } else { &book.bids };
-        let expected_price = match fill_estimate(levels, amount, limit, buy) {
-            Ok(price) => price,
-            Err(available) => {
-                return Err(format!(
-                    "盘口太薄：价格保护 {}% 以内只能成交 {}，这笔需要 {}。请减小金额或调大「设置」页的滑点上限。",
-                    guard::trim_number(settings.max_slippage_percent),
-                    guard::trim_number(available),
-                    guard::trim_number(amount)
-                ));
+        let mut depth_fitted = None;
+        let mut budget = if intent.options.risk_usdt > 0.0 {
+            // 先按最优价估算预算，再按真实深度收缩，避免用金额上限去试吃整本盘口。
+            price_terms(intent, reference, reference)?.3.min(settings.max_notional)
+        } else { intent.notional };
+        // 每次缩量都必须按新的吃单均价复算，数量向下取交易所步长。
+        for _ in 0..6 {
+            let amount = order_amount(core, &unified, market, budget, reference)?;
+            let expected_price = match fill_estimate(levels, amount, limit, buy) {
+                Ok(price) => price,
+                Err(available) if intent.options.depth_fit && available > 0.0 => {
+                    depth_fitted = Some(budget);
+                    budget = available * 0.95 * reference;
+                    continue;
+                }
+                Err(available) => return Err(format!("盘口太薄，保护价内可成交 {available}，需要 {amount}。")),
+            };
+            let (stop, target, cost, cap) = price_terms(intent, reference, expected_price)?;
+            let cap = cap.min(settings.max_notional);
+            let notional = amount * expected_price;
+            if (intent.options.risk_usdt > 0.0 || intent.strategy_id == crate::desk::ID) && notional > cap * (1.0 + 1e-10) {
+                budget = cap * reference / expected_price;
+                continue;
             }
-        };
-        let notional = amount * expected_price;
-        let margin = notional / f64::from(intent.leverage);
-        let available = available_usdt(&mut core).await;
-        if let Some(available) = available {
-            if available < margin * MARGIN_HEADROOM {
-                return Err(format!(
-                    "可用保证金不足：这笔约需 {:.2} USDT（含 10% 余量），账户可用 {:.2} USDT。",
-                    margin * MARGIN_HEADROOM,
-                    available
-                ));
+            let net = net_risk_reward(stop,target,cost);
+            if intent.options.min_net_rr > 0.0 && net < intent.options.min_net_rr {
+                let min = intent.options.min_net_rr;
+                let needed = min * (stop + cost) + cost;
+                return Err(format!("双边成本约 {cost:.3}%，净盈亏比 {net:.2} 低于 {min}。按当前止损，毛止盈至少需 {needed:.2}%。"));
             }
+            let margin = notional / f64::from(intent.leverage);
+            let available = check_margin(funds, margin)?;
+            return Ok(Plan { unified, tick, shared_leverage, quote, quoted_at, amount, limit, expected_price, notional,
+                margin, available, depth_fitted, stop, target });
         }
-        Ok(Plan { unified, tick, shared_leverage, quote, quoted_at, amount, limit, expected_price, notional, margin, available })
+        Err("盘口估算未能满足金额或风险预算，请刷新再试。".into())
     }
 
     /// 对账结果太旧或上次失败时，开仓前现对一次。
     async fn ensure_fresh_reconciliation(&self, account: &Account) {
         let report = self.reconciliation.lock().await.clone();
-        let stale = report["time"].as_i64().is_none_or(|time| now_ms() - time > 3 * RECONCILE_INTERVAL_MS)
-            || !report["error"].is_null();
-        if stale {
+        if reconcile::needs_refresh(&report, now_ms()) {
             self.reconcile_locked(account).await;
             *self.last_reconcile.lock().await = now_ms();
         }
@@ -425,7 +450,7 @@ impl Trader {
         // 现在有就是这张单成交了（宁可多挂一次保护，也不能留下没有止损的仓位）。
         let resolution = match resolution {
             EntryResolution::Unfilled => match position_execution(core, trade).await {
-                Some(execution) => {
+                Ok(Some(execution)) => {
                     self.update_entry(trade, |order| {
                         order.status = "filled".into();
                         order.average = Some(execution.average());
@@ -434,13 +459,15 @@ impl Trader {
                     });
                     EntryResolution::Filled(execution)
                 }
-                None => EntryResolution::Unfilled,
+                Ok(None) => EntryResolution::Unfilled,
+                Err(error) => EntryResolution::Pending(format!("无法核对持仓：{error}")),
             },
             other => other,
         };
         match resolution {
             EntryResolution::Filled(execution) => self.protect(core, trade, execution, slippage).await,
             EntryResolution::Unfilled => {
+                self.invalidate_reconciliation().await;
                 trade.status = "unfilled".into();
                 trade.closed_at = Some(now_ms());
                 trade.error = None;
@@ -475,10 +502,13 @@ impl Trader {
         trade.amount = amount;
         trade.notional = execution.quote;
         let sign = trade.side.sign();
-        let stop_loss = entry_price * (1.0 - sign * trade.stop_loss_percent / 100.0);
-        let take_profit = entry_price * (1.0 + sign * trade.take_profit_percent / 100.0);
+        let stop_loss = trade.stop_loss.unwrap_or(entry_price * (1.0 - sign * trade.stop_loss_percent / 100.0));
+        let take_profit = trade.take_profit.unwrap_or(entry_price * (1.0 + sign * trade.take_profit_percent / 100.0));
+        trade.stop_loss_percent = (1.0 - stop_loss / entry_price) * sign * 100.0;
+        trade.take_profit_percent = (take_profit / entry_price - 1.0) * sign * 100.0;
         trade.stop_loss = Some(stop_loss);
         trade.take_profit = Some(take_profit);
+        self.invalidate_reconciliation().await;
         trade.status = "open".into();
         self.save(trade)?;
 
@@ -544,7 +574,7 @@ impl Trader {
         if !intent.notional.is_finite() || intent.notional <= 0.0 {
             return Err("下单金额必须大于 0。".into());
         }
-        if intent.notional > settings.max_notional {
+        if intent.notional > settings.max_notional && intent.options.risk_usdt <= 0.0 {
             return Err(format!(
                 "下单金额 {} USDT 超过单笔上限 {} USDT（在「设置」页的交易保护规则里改）。",
                 intent.notional, settings.max_notional
@@ -553,11 +583,11 @@ impl Trader {
         if intent.leverage < 1 || intent.leverage > settings.max_leverage {
             return Err(format!("杠杆必须在 1 到 {} 倍之间。", settings.max_leverage));
         }
-        if !(0.1..=20.0).contains(&intent.stop_loss_percent) {
+        if intent.options.structure.is_none() && !(0.1..=20.0).contains(&intent.stop_loss_percent) {
             return Err("止损幅度必须在 0.1% 到 20% 之间。".into());
         }
         // The stop must trigger before liquidation; keep a margin below 1/leverage.
-        if intent.stop_loss_percent >= 80.0 / intent.leverage as f64 {
+        if intent.options.structure.is_none() && intent.stop_loss_percent >= 80.0 / intent.leverage as f64 {
             return Err(format!(
                 "{} 倍杠杆下止损幅度必须小于 {:.2}%，否则可能先被强平。",
                 intent.leverage,
@@ -737,6 +767,7 @@ impl Trader {
                         Some(seen) if now - seen >= EXIT_CONFIRM_MS => {}
                         Some(_) => continue,
                         None => {
+                            self.invalidate_reconciliation().await;
                             trade.exit_seen_at = Some(now);
                             let _ = self.save(&trade);
                             continue;
@@ -761,6 +792,7 @@ impl Trader {
     pub(super) async fn finish_exchange_exit(&self, core: &mut BinanceusdmCore, trade: &mut Trade) {
         cancel_trigger(core, trade, "stop-loss").await;
         cancel_trigger(core, trade, "take-profit").await;
+        self.invalidate_reconciliation().await;
         trade.status = "closed".into();
         trade.exit_reason = Some("仓位已在交易所平掉（来源待核实）".into());
         trade.closed_at = Some(now_ms());
@@ -771,6 +803,9 @@ impl Trader {
     /// Cancels the protective orders and closes whatever position remains with protected limit IOC orders.
     /// 限价内没平完时留在「平仓中」，后台每 5 秒按新报价继续平。
     pub(super) async fn close_locked(&self, core: &mut BinanceusdmCore, trade: &mut Trade, reason: &str, slippage: f64) {
+        if trade.status != "closing" {
+            self.invalidate_reconciliation().await;
+        }
         trade.status = "closing".into();
         let _ = self.save(trade);
         cancel_trigger(core, trade, "stop-loss").await;
@@ -848,6 +883,7 @@ impl Trader {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        self.invalidate_reconciliation().await;
         trade.status = "closed".into();
         trade.exit_reason = Some(reason.into());
         trade.exit_price = exit_average(trade).or(trade.exit_price);
@@ -880,8 +916,32 @@ pub(super) fn exit_average(trade: &Trade) -> Option<f64> {
 /// 开仓前要求的可用保证金余量：所需保证金 × 1.1。
 const MARGIN_HEADROOM: f64 = 1.1;
 
+pub(super) fn check_margin(available: Option<f64>, margin: f64) -> TradeResult<f64> {
+    let available = available.ok_or("无法确认账户可用保证金，暂停本次开仓。")?;
+    let required = margin * MARGIN_HEADROOM;
+    if available < required {
+        return Err(format!("可用保证金不足：这笔约需 {required:.2} USDT（含 10% 余量），账户可用 {available:.2} USDT。"));
+    }
+    Ok(available)
+}
+
+/// 同一笔盘口预估对应的止损、止盈、往返成本与金额上限。风险预算只约束预估损失。
+fn price_terms(intent: &OrderIntent, best: f64, price: f64) -> TradeResult<(f64,f64,f64,f64)> {
+    let (stop,target) = if let Some(model) = intent.options.structure {
+        let (s,t,problem) = model.distances(price,intent.side,intent.leverage);
+        if let Some(reason) = problem {return Err(reason);}
+        (s,t)
+    } else { (intent.stop_loss_percent,intent.take_profit_percent) };
+    let cost = round_trip_cost_percent((price/best - 1.0)*100.0*intent.side.sign());
+    let risk = intent.options.risk_usdt;
+    let cap = if risk > 0.0 { (risk * 100.0 / (stop + cost)).min(intent.notional) } else { intent.notional };
+    Ok((stop,target,cost,cap))
+}
+
 /// 通过全部检查后的下单计划。
 pub(super) struct Plan {
+    pub stop: f64,
+    pub target: f64,
     pub unified: String,
     pub tick: f64,
     /// 同一合约的另一方向已有仓位或挂单：杠杆共用，只核对不修改。
@@ -894,8 +954,24 @@ pub(super) struct Plan {
     pub expected_price: f64,
     pub notional: f64,
     pub margin: f64,
-    /// 账户可用 USDT；读不到时为 None（只提示，不拦）。
-    pub available: Option<f64>,
+    /// 已核实的账户可用 USDT。
+    pub available: f64,
+    /// DepthFit 缩过单时记下原始金额（USDT）。
+    pub depth_fitted: Option<f64>,
+}
+
+/// Taker 手续费率（%），开平各一次。
+pub(super) const TAKER_FEE_PERCENT: f64 = 0.05;
+
+/// 预估双边摩擦成本（%）：开平两次 taker 手续费 + 入场滑点 + 止损出场按 1.5 倍入场滑点预留。
+pub(super) fn round_trip_cost_percent(entry_slippage_percent: f64) -> f64 {
+    TAKER_FEE_PERCENT * 2.0 + entry_slippage_percent.max(0.0) * 2.5
+}
+
+/// 净盈亏比：(止盈 − 成本) / (止损 + 成本)。
+pub(crate) fn net_risk_reward(stop_loss_percent: f64, take_profit_percent: f64, cost_percent: f64) -> f64 {
+    let risk = stop_loss_percent + cost_percent;
+    if risk <= 0.0 { 0.0 } else { (take_profit_percent - cost_percent) / risk }
 }
 
 impl Plan {
@@ -904,6 +980,21 @@ impl Plan {
         let best = if buy { self.quote.ask } else { self.quote.bid };
         let sign = intent.side.sign();
         let slippage = (self.expected_price / best - 1.0) * 100.0 * sign;
+        let cost = round_trip_cost_percent(slippage);
+        let net_rr = net_risk_reward(self.stop, self.target, cost);
+        let max_loss = self.notional * (self.stop + cost) / 100.0;
+        let mut warnings = Vec::new();
+        if intent.options.risk_usdt > 0.0 {
+            warnings.push(format!("风险预算 {} USDT，按预计成交价和成本估算。实际成交、跳价和资金费可能使亏损超出预算。",
+                guard::trim_number(intent.options.risk_usdt)));
+        }
+        if let Some(original) = self.depth_fitted {
+            warnings.push(format!(
+                "盘口较薄，已按 DepthFit 从 {} USDT 自动缩单至约 {} USDT。",
+                guard::trim_number(original),
+                guard::trim_number((self.notional * 100.0).round() / 100.0)
+            ));
+        }
         json!({
             "symbol": intent.symbol,
             "side": intent.side,
@@ -918,11 +1009,41 @@ impl Plan {
             "leverage": intent.leverage,
             "margin": (self.margin * 100.0).round() / 100.0,
             "available": self.available,
-            "stopLoss": self.expected_price * (1.0 - sign * intent.stop_loss_percent / 100.0),
-            "takeProfit": self.expected_price * (1.0 + sign * intent.take_profit_percent / 100.0),
+            "stopLoss": self.expected_price * (1.0 - sign * self.stop / 100.0),
+            "takeProfit": self.expected_price * (1.0 + sign * self.target / 100.0),
             "maxHoldMinutes": intent.max_hold_seconds / 60,
             "confirmRequired": settings.mode == Mode::Live,
-            "warnings": if self.available.is_none() { json!(["读不到账户可用保证金，下单时只能由交易所判断。"]) } else { json!([]) },
+            "estimatedCostPercent": (cost * 10_000.0).round() / 10_000.0,
+            "netRiskReward": (net_rr * 100.0).round() / 100.0,
+            "minNetRiskReward": intent.options.min_net_rr,
+            "estimatedMaxLossUsdt": (max_loss * 100.0).round() / 100.0,
+            "requiredTargetPercent": intent.options.min_net_rr * (self.stop + cost) + cost,
+            "stopLossPercent": self.stop,
+            "takeProfitPercent": self.target,
+            "depthFitted": self.depth_fitted.is_some(),
+            "breakeven1r": intent.options.breakeven_1r,
+            "warnings": warnings,
         })
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn net_risk_budget_uses_the_same_book_as_the_trigger_distances() {
+        let intent = OrderIntent {
+            strategy_id:crate::desk::ID.into(), strategy_name:"测试".into(), symbol:"BTCUSDT".into(),
+            side: Side::Short, notional:100.0,leverage:2, stop_loss_percent:1.25, take_profit_percent:2.25,
+            max_hold_seconds:300,note:String::new(),
+            options: EntryOptions {structure:Some(Structure{high:106.0,low:100.0,atr:0.5,follow:false,target_rr:1.8}),
+                risk_usdt:1.0,..EntryOptions::default()},
+        };
+        let (stop,target,cost,cap)=price_terms(&intent,103.1,103.0).unwrap();
+        assert!((103.0*(1.0+stop/100.0)-106.309).abs()<1e-8);
+        assert!(cost>0.34 && cap<30.0 && target>stop);
+        assert!((cap*(cost+stop)/100.0-1.0).abs()<1e-9);
+        assert!(price_terms(&intent,107.0,107.0).is_err());
     }
 }

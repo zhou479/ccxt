@@ -338,7 +338,8 @@ mod tests {
         }))
         .unwrap();
         let text = with_checkup.text();
-        assert!(text.contains("体检：加分 0 · 减分 0（经验判断，还没用历史数据检验）"));
+        assert!(text.contains("体检：加分 0 · 减分 0（经验判断，建议结合策略页净盈亏比测算）"));
+        assert!(text.contains("结论：观望"));
         assert!(text.ends_with("· 流动性【缺数据】没有取到 24 小时成交额"));
 
         let test = format_event(&json!({"kind": "test"})).unwrap();

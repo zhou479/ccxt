@@ -18,6 +18,7 @@ use crate::checkup;
 use crate::history::History;
 use crate::notifications::{format_event, Notifier};
 use crate::now_ms;
+use crate::radar::Radar;
 use crate::store::{Delivery, Result, Store};
 use crate::streams::{Event as StreamEvent, Streams};
 use crate::strategy::{Detection, Move, PendingCheck, PriceWindow, Rule, Sample, Volume};
@@ -66,6 +67,8 @@ struct Monitor {
     notifier: Arc<Notifier>,
     /// 读取告警前的强平记录；没有本地历史库时为 None。
     history: Option<Arc<History>>,
+    /// 实时雷达：给体检提供下架排期与全市场并发异动计数。
+    radar: Option<Arc<Radar>>,
     streams: Arc<Streams>,
     owner: String,
     rule: Rule,
@@ -83,6 +86,7 @@ pub async fn supervise(
     binance: Arc<Binance>,
     notifier: Arc<Notifier>,
     history: Option<Arc<History>>,
+    radar: Option<Arc<Radar>>,
     streams: Arc<Streams>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -93,6 +97,7 @@ pub async fn supervise(
             owner: Uuid::new_v4().to_string(),
             notifier: Arc::clone(&notifier),
             history: history.clone(),
+            radar: radar.clone(),
             streams: Arc::clone(&streams),
             rule: Rule::default(),
             version: 0,
@@ -230,11 +235,12 @@ impl Monitor {
                 };
                 let binance = Arc::clone(&self.binance);
                 let history = self.history.clone();
+                let radar = self.radar.clone();
                 self.contexts.spawn(async move {
                     let symbol = event["symbol"].as_str().unwrap_or_default().to_owned();
                     let time = event["time"].as_i64().unwrap_or_default();
                     let (ratios, facts) =
-                        tokio::join!(binance.ratios(&symbol, time), checkup::gather(&binance, history, &event));
+                        tokio::join!(binance.ratios(&symbol, time), checkup::gather(&binance, history, radar, &event));
                     let mut context = json!(ratios);
                     context["checkup"] = checkup::report(&facts, event["change"].as_f64().unwrap_or_default() > 0.0);
                     (id, context)

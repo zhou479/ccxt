@@ -1,6 +1,6 @@
 // 「策略」页签（参考 arb-bot 的策略页）：一张表列出最近的告警（同一个币 15 分钟内连续的合成一行），
 // 每行除了告警数字和体检，还有「条件」（候选条件过没过）和「追 / 反」（后台预检能不能下单）。
-// 候选条件有总开关：开着时表里只显示有效时间内、满足全部条件的告警，只有这些能下单；关掉时显示全部告警，有效时间内的都能下单。
+// 候选条件有总开关：开着时表里显示有效时间内的全部候选，通过条件才可下单；关掉时显示全部告警，硬否决仍有效。
 // 左边表格只放价格对比和状态（告警价、现价、告警后涨跌；状态 ✓ 预检 / ✗ 预检）；右边常驻「开仓计划」栏（参考 arb-bot，跟着页面滚动时贴在顶栏下面），点一行在这里看详情，
 // 再点同一行、点「✕」或按 Esc 取消选中。详情栏里：关键数字 → 候选条件 → 选方向（追 / 反）→ 预检和下单计划 → 下单 → 告警和体检分析 → 走势和盘口 → 持币集中度（点了才查）。
 // 判断都在后端（src/desk.rs），这里只排版。条件和参数的表单只画一次，自动刷新不会冲掉正在输入的内容。
@@ -18,7 +18,7 @@ const SIDE = { long: "做多", short: "做空" };
 
 const state = {
   data: null, error: "", monitor: null, monitorError: "",
-  direction: "all", plusOnly: false, shown: PAGE,
+  direction: "all", passedOnly: false, plusOnly: false, shown: PAGE,
   selected: null, side: null,
   dirty: false, saving: false, formMessage: "",
   plan: null, planAt: 0, planError: "", busy: false, confirm: "", result: null,
@@ -26,17 +26,20 @@ const state = {
 
 const CONDITIONS = [
   ["freshMinutes", "告警", "分钟内", "多久之内的告警能下单（5–120）"],
-  ["minPlus", "加分 ≥", "项", "体检加分至少几项（0–6）"],
-  ["maxMinus", "减分 ≤", "项", "体检减分最多几项（0–6）"],
-  ["maxFundingPercent", "|资金费率| ≤", "%", "资金费率绝对值上限"],
+  ["minPlus", "加分 ≥", "项", "体检加分至少几项（0–9）"],
+  ["maxMinus", "减分 ≤", "项", "体检减分最多几项（0–9）"],
+  ["maxFundingPercent", "资金费率 ≤", "%", "顺势看绝对值，限定反手方向时只看预计支付的费率"],
   ["minTurnoverWan", "24h 成交 ≥", "万", "24 小时成交额下限（万 USDT）"],
 ];
 const ORDER = [
-  ["notional", "金额", "USDT"],
+  ["notional", "金额上限", "USDT"],
   ["leverage", "杠杆", "倍"],
-  ["stopLossPercent", "止损", "%"],
-  ["takeProfitPercent", "止盈", "%"],
+  ["stopLossPercent", "固定止损", "%"],
+  ["takeProfitPercent", "固定止盈", "%"],
   ["holdMinutes", "最长持有", "分钟"],
+  ["targetRr", "顺势目标", "R"],
+  ["riskUsdt", "风险预算", "USDT"],
+  ["minNetRr", "最低净盈亏比", "R"],
 ];
 
 const skeleton = () => html`
@@ -46,14 +49,17 @@ const skeleton = () => html`
       <button type="button" class="btn small" id="desk-toggle" disabled>候选条件</button>
       <span id="desk-conditions" class="controls">
         ${CONDITIONS.map(([key, label, unit, help]) => html`<label title="${help}">${label} <input class="mini" data-field="${key}" inputmode="decimal" aria-label="${help}"> ${unit}</label>`)}
-        <label><input type="checkbox" data-field="requireOiUp"> 持仓量要增加</label>
+        <label><input type="checkbox" data-field="requireDecision"> 只按体检方向</label>
+        <label><input type="checkbox" data-field="requireOiUp"> 顺势增仓 ≥ 1%</label>
         <label><input type="checkbox" data-field="skipBtcDriven"> 排除跟大盘走的</label>
       </span>
     </div>
     <div class="controls">
       <strong>下单参数</strong>
       ${ORDER.map(([key, label, unit]) => html`<label>${label} <input class="mini" data-field="${key}" inputmode="decimal" aria-label="${label}（${unit}）"> ${unit}</label>`)}
-      <span class="muted">方向每次下单时手选</span>
+      <label><input type="checkbox" data-field="dynamicTpSl"> 动态止盈止损</label>
+      <label><input type="checkbox" data-field="depthFit"> 薄盘口缩量</label>
+      <span class="muted">预算填 0 使用固定金额，最低净盈亏比填 0 关闭该项检查。</span>
       <button type="submit" class="btn small primary" id="desk-save" hidden>保存</button>
       <button type="button" class="btn small ghost" id="desk-revert" hidden>撤销</button>
       <span id="desk-message" class="muted"></span>
@@ -76,16 +82,20 @@ function fillForm(config) {
 function readForm() {
   const value = (key) => {
     const input = document.querySelector(`#desk-form [data-field="${key}"]`);
-    return input.type === "checkbox" ? input.checked : Number(input.value);
+    return input.type === "checkbox" ? input.checked : input.value.trim() === "" ? NaN : Number(input.value);
   };
   return {
     conditions: {
-      enabled: state.data?.config.conditions.enabled ?? true,
+      ...state.data.config.conditions,
+      requireDecision: value("requireDecision"),
       freshMinutes: Math.trunc(value("freshMinutes")), minPlus: Math.trunc(value("minPlus")), maxMinus: Math.trunc(value("maxMinus")),
       requireOiUp: value("requireOiUp"), maxFundingPercent: value("maxFundingPercent"),
       minTurnover24h: value("minTurnoverWan") * 1e4, skipBtcDriven: value("skipBtcDriven"),
     },
     order: {
+      ...state.data.config.order,
+      dynamicTpSl: value("dynamicTpSl"), targetRr: value("targetRr"), minNetRr: value("minNetRr"),
+      riskUsdt: value("riskUsdt"), depthFit: value("depthFit"),
       notional: value("notional"), leverage: Math.trunc(value("leverage")), stopLossPercent: value("stopLossPercent"),
       takeProfitPercent: value("takeProfitPercent"), holdMinutes: Math.trunc(value("holdMinutes")),
     },
@@ -113,25 +123,28 @@ function rows() {
         const checkup = event.context?.checkup;
         if (!checkup || checkup.plus <= checkup.minus) return false;
       }
-      return !conditionsOn() || candidate?.meets === true;
+      return state.passedOnly ? candidate?.passed === true : !conditionsOn() || Boolean(candidate);
     });
 }
 
 /** 状态（参考 arb-bot）：✓ 预检 = 追或反任一方向能下单；✗ 预检 = 两个方向都不能；还没查完是「预检中」，过了有效时间是「已过期」。 */
 function statusView(candidate, trading) {
   if (!candidate) return html`<span class="tag missing">已过期</span>`;
-  if (!trading.enabled) return html`<span class="tag missing">未开启下单</span>`;
+  if (!trading.enabled) return html`<span class="tag missing">仅测算</span>`;
   if (!candidate.passed) return html`<span class="tag down">✗ 条件</span>`;
-  const checks = [candidate.prechecks.long, candidate.prechecks.short];
+  if (candidate.decision?.side && candidate.calc?.[candidate.decision.side]?.problem) return html`<span class="tag warn">待复核</span>`;
+  const checks = candidate.requiredSide ? [candidate.prechecks[candidate.requiredSide]] : [candidate.prechecks.long, candidate.prechecks.short];
   if (checks.some((check) => check?.ok)) return html`<span class="tag up">✓ 预检</span>`;
   if (checks.every(Boolean)) return html`<span class="tag down">✗ 预检</span>`;
   return html`<span class="tag missing">预检中</span>`;
 }
 
 function rowView({ group, candidate }, trading) {
+  const verdict = candidate?.decision;
+  const invalid = verdict?.side && candidate.calc?.[verdict.side]?.problem;
   return html`<tr class="alert-tr${state.selected === group.id ? " open" : ""}${candidate ? "" : " dim"}" data-action="select" data-id="${group.id}">
     ${alertCells(group, state.data?.prices)}
-    <td>${statusView(candidate, trading)}</td>
+    <td>${invalid ? html`<span class="tag warn" title="${invalid}">结构失效</span>` : verdict?.label ?? "—"}</td><td>${statusView(candidate, trading)}</td>
   </tr>`;
 }
 
@@ -150,19 +163,20 @@ function listView() {
   return html`<div class="card">
     <div class="controls">
       <span class="seg">${seg("all", "全部")}${seg("up", "上涨")}${seg("down", "下跌")}</span>
+      <label><input type="checkbox" data-action="passed-only" ${state.passedOnly ? "checked" : ""}> 只看符合条件</label>
       <label><input type="checkbox" data-action="plus-only" ${state.plusOnly ? "checked" : ""}> 只看加分多于减分</label>
       <span class="grow"></span>
       <span class="muted">${conditionsOn()
-        ? `条件开着：只显示最近 ${fresh} 分钟内满足全部条件的（${meets} / ${data.candidates.length} 个币）`
-        : `条件关着：显示全部告警，最近 ${fresh} 分钟内的 ${data.candidates.length} 个币能下单`}</span>
+        ? `最近 ${fresh} 分钟 · 符合条件 ${meets} / ${data.candidates.length} 个币`
+        : `条件关着：显示全部告警，最近 ${fresh} 分钟内的 ${data.candidates.length} 个币可测算，硬否决仍有效`}</span>
     </div>
     <p class="muted">${trading.enabled
-      ? html`后台预检（${fixed(order.notional, 2)} USDT · ${order.leverage}x · ${MODE[trading.mode]}）：有效时间内每个币的「追」「反」两个方向都查，
+      ? html`后台预检（${fixed(order.notional, 2)} USDT · ${order.leverage}x · ${MODE[trading.mode]}）：按允许的方向检查，
         走一遍和下单前一样的检查。已查 ${checked.length} 个，✓ 能下单 ${checked.filter((item) => item.ok).length} · ✗ 不能 ${checked.filter((item) => !item.ok).length}；
         能下单的 90 秒重查，其余 3 分钟重查，下单前会再查一遍。`
-      : html`<span class="down">还没开启下单，不做交易预检。</span>先在顶栏「模式」选择模拟盘或实盘。`}</p>
+      : html`<span class="down">还没开启下单，不做交易预检。</span>仍可查看体检和参考价测算。`}</p>
     ${list.length ? html`<div class="table-wrap alert-table"><table>
-      <thead><tr>${ALERT_HEAD}<th>状态</th></tr></thead>
+      <thead><tr>${ALERT_HEAD}<th>体检结论</th><th>状态</th></tr></thead>
       <tbody>${list.slice(0, state.shown).map((row) => rowView(row, trading))}</tbody>
     </table></div>
     ${list.length > state.shown ? html`<div class="controls"><button type="button" class="btn" data-action="more">再显示 ${Math.min(PAGE, list.length - state.shown)} 行</button></div>` : ""}`
@@ -179,6 +193,8 @@ function planView(plan) {
     <div class="kv"><span>按盘口预估成交价</span><strong>${fixed(plan.expectedPrice, 8)}（滑点 ${percent(plan.expectedSlippagePercent, 3)}）</strong></div>
     <div class="kv"><span>保证金 / 账户可用</span><strong>${fixed(plan.margin, 2)} / ${plan.available === null ? "读不到" : fixed(plan.available, 2)} USDT · ${plan.leverage} 倍</strong></div>
     <div class="kv"><span>止损 / 止盈（按预估价算）</span><strong>${fixed(plan.stopLoss, 8)} / ${fixed(plan.takeProfit, 8)}</strong></div>
+    <div class="kv"><span>预计往返成本 / 净盈亏比</span><strong>${fixed(plan.estimatedCostPercent, 3)}% / ${fixed(plan.netRiskReward, 2)}R</strong></div>
+    <div class="kv"><span>含成本预计亏损</span><strong>${fixed(plan.estimatedMaxLossUsdt, 3)} USDT</strong></div>
     <div class="kv"><span>最长持有</span><strong>${plan.maxHoldMinutes} 分钟</strong></div>
     ${(plan.warnings ?? []).map((warning) => html`<div class="notice warn">${warning}</div>`)}
   </div>`;
@@ -192,17 +208,40 @@ function selection() {
   return { group, candidate };
 }
 
+function estimateView(candidate, side) {
+  const c = candidate.calc?.[side];
+  if (!c) return "";
+  const min = state.data.config.order.minNetRr;
+  const below = min > 0 && c.netRr < min;
+  return html`<h3 class="panel-title">${SIDE[side]} · ${c.source === "dynamic" ? "动态" : "固定"}测算</h3>
+    <div class="confirm-box">
+      <div class="kv"><span>${candidate.referenceTime ? "行情参考价" : "告警价（无新报价）"}</span><strong>${fixed(c.price,8)}</strong></div>
+      <div class="kv"><span>止损 · ${fixed(c.stopLossPercent,2)}%</span><strong class="down">${fixed(c.stopLoss,8)}</strong></div>
+      <div class="kv"><span>止盈 · ${fixed(c.takeProfitPercent,2)}%</span><strong class="up">${fixed(c.takeProfit,8)}</strong></div>
+      <div class="kv"><span>参考金额 / 预计亏损</span><strong>${fixed(c.notional,2)} / ${fixed(c.riskUsdt,3)} USDT</strong></div>
+      <div class="kv"><span>净盈亏比</span><strong class="${below ? "down" : ""}">${fixed(c.netRr,2)}R</strong></div>
+      <p class="muted">${c.note}。试算预留 ${fixed(c.costPercent,2)}% 往返成本，实际预检按盘口重算。</p>
+      ${c.problem ? html`<div class="notice warn">${c.problem}</div>` : ""}
+      ${below ? html`<div class="notice warn">按此成本，毛止盈需达到 ${fixed(c.requiredTargetPercent,2)}% 才能满足 ${min}R。</div>` : ""}
+    </div>`;
+}
+
 function orderView(candidate) {
   const trading = state.data.trading;
   const follow = sideFor(candidate.change, true);
   const fade = sideFor(candidate.change, false);
   const precheck = state.side ? candidate.prechecks[state.side] : null;
-  const fresh = state.plan && state.plan.side === state.side && Date.now() - state.planAt < PLAN_FRESH_MS;
-  const canOrder = trading.enabled && candidate.passed && fresh && !state.busy && !state.dirty;
+  const permitted = (side) => candidate.passed && (!candidate.requiredSide || candidate.requiredSide === side);
+  const viewSide = state.side ?? candidate.decision?.side ?? follow;
+  const fresh = state.plan && state.plan.alertId === candidate.alertId && state.plan.side === state.side && Date.now() - state.planAt < PLAN_FRESH_MS;
+  const canOrder = trading.enabled && permitted(state.side) && fresh && !state.busy && !state.dirty;
   const blocked = !trading.enabled ? "还没开启下单：先在顶栏「模式」选择模拟盘或实盘。"
-    : !candidate.passed ? "没满足全部候选条件，不能下单（可以放宽条件，或关掉条件开关）。"
+    : !permitted(state.side) ? "当前方向未通过策略条件，仅供测算。"
     : state.dirty ? "下单参数改了还没保存，先保存。" : "";
   return html`
+    <h3 class="panel-title">告警时 · ${candidate.decision?.label ?? "暂无体检结论"}</h3>
+    ${(candidate.decision?.reasons ?? []).map((reason) => html`<p class="muted">${reason}</p>`)}
+    ${estimateView(candidate,viewSide)}
     <h3 class="panel-title">候选条件 ${candidate.meets ? html`<span class="tag up">全部满足</span>` : html`<span class="tag down">有不满足的</span>`}
       ${conditionsOn() ? "" : html`<span class="muted">条件开关关着，只作参考</span>`}</h3>
     <ul class="check-list">${candidate.checks.map((check) => html`<li class="${check.pass ? "pass" : "fail"}"><span>${check.pass ? "✓" : "✗"}</span><span class="muted">${check.label}</span><span>${check.text}</span></li>`)}</ul>
@@ -213,9 +252,9 @@ function orderView(candidate) {
         <button type="button" class="${state.side === follow ? "on" : ""}" data-action="side" data-side="${follow}">追 · ${SIDE[follow]}</button>
         <button type="button" class="${state.side === fade ? "on" : ""}" data-action="side" data-side="${fade}">反 · ${SIDE[fade]}</button>
       </span>
-      ${state.side && trading.enabled ? html`<button type="button" class="btn small" data-action="preview" ${state.busy || state.dirty ? "disabled" : ""}>${state.busy && !state.plan ? "正在预检…" : "重新预检"}</button>` : ""}
+      ${state.side && trading.enabled && permitted(state.side) ? html`<button type="button" class="btn small" data-action="preview" ${state.busy || state.dirty ? "disabled" : ""}>${state.busy && !state.plan ? "正在预检…" : "重新预检"}</button>` : ""}
     </div>
-    ${!state.side ? html`<p class="muted">先选方向：追 = 顺着异动方向，反 = 反着做，没有默认值。体检是按顺着异动方向判断的，选「反」时加分项对你可能是减分。</p>` : ""}
+    ${!state.side ? html`<p class="muted">上方为参考测算。选方向可切换追单或反手，符合条件时再进行盘口预检。</p>` : ""}
     ${state.side && trading.enabled && !state.plan && !state.planError && precheck
       ? html`<p class="muted">后台预检（${ago(precheck.at)}）：${precheck.ok ? "能下单" : precheck.reason}</p>` : ""}
     ${state.planError ? html`<div class="notice error">预检不过：${state.planError}</div>` : ""}
@@ -283,6 +322,9 @@ async function load(ctx) {
   const [desk, monitor] = await Promise.allSettled([ctx.getJson("/api/desk"), ctx.getJson("/api/markets/background-monitor")]);
   if (!ticket.current()) return;
   if (desk.status === "fulfilled") {
+    if (state.plan && (state.plan.accountRevision !== desk.value.trading.accountRevision ||
+        JSON.stringify(state.data?.config) !== JSON.stringify(desk.value.config) ||
+        !desk.value.candidates.some((row) => row.alertId === state.plan.alertId && row.passed))) resetPlan();
     state.data = desk.value;
     state.error = "";
     if (!state.dirty) fillForm(desk.value.config);
@@ -324,16 +366,21 @@ async function saveConfig(ctx, config, message) {
 
 async function preview(ctx) {
   const picked = selection();
-  if (!state.side || !picked?.candidate || !state.data?.trading.enabled) return;
+  if (!state.side || !picked?.candidate) return;
+  if (!state.data?.trading.enabled || !picked.candidate.passed || (picked.candidate.requiredSide && picked.candidate.requiredSide !== state.side)) {
+    resetPlan();
+    paint(ctx);
+    return;
+  }
   state.busy = true;
   resetPlan();
   state.result = null;
   paint(ctx);
-  const request = { symbol: picked.candidate.symbol, side: state.side, accountRevision: state.data.trading.accountRevision };
+  const request = { alertId: picked.candidate.alertId, symbol: picked.candidate.symbol, side: state.side, accountRevision: state.data.trading.accountRevision };
   const result = await ctx.api("/api/desk/preview", "POST", request);
   state.busy = false;
-  if (result.ok && selection()?.candidate?.symbol === request.symbol && request.side === state.side) {
-    state.plan = result.body.plan;
+  if (result.ok && selection()?.candidate?.alertId === request.alertId && request.side === state.side) {
+    state.plan = { ...result.body.plan, alertId: request.alertId, accountRevision: request.accountRevision };
     state.planAt = Date.now();
   } else if (!result.ok) {
     state.planError = result.error;
@@ -343,7 +390,7 @@ async function preview(ctx) {
 
 async function order(ctx) {
   const plan = state.plan;
-  if (!plan || state.busy) return;
+  if (!plan || state.busy || state.dirty || plan.alertId !== selection()?.candidate?.alertId || Date.now() - state.planAt >= PLAN_FRESH_MS) return;
   const confirm = state.confirm.trim().toUpperCase();
   if (plan.confirmRequired && confirm !== plan.symbol) {
     state.result = { kind: "warn", text: `实盘下单请先输入 ${plan.symbol} 确认。` };
@@ -352,7 +399,7 @@ async function order(ctx) {
   state.busy = true;
   paint(ctx);
   const result = await ctx.api("/api/desk/order", "POST", {
-    symbol: plan.symbol, side: state.side, accountRevision: state.data.trading.accountRevision,
+    alertId: plan.alertId, symbol: plan.symbol, side: state.side, accountRevision: plan.accountRevision,
     confirm: plan.confirmRequired ? confirm : undefined,
   }, { timeout: 120_000 });
   state.busy = false;
@@ -403,7 +450,7 @@ export default {
       if (!saved) return;
       const on = !saved.conditions.enabled;
       if (await saveConfig(ctx, { ...saved, conditions: { ...saved.conditions, enabled: on } },
-        on ? "条件已打开：只有满足全部条件的告警能下单。" : "条件已关掉：有效时间内的告警都能下单，不再按条件拦。")) {
+        on ? "条件已打开：只有满足全部条件的告警能下单。" : "已关闭附加筛选，可查看全部告警。硬否决仍然有效。")) {
         state.shown = PAGE;
         paint(ctx);
       }
@@ -433,6 +480,7 @@ export default {
       else if (action === "order") void order(ctx);
     });
     delegate(root, "change", "[data-action]", (event, target) => {
+      if (target.dataset.action === "passed-only") { state.passedOnly = target.checked; state.shown = PAGE; paint(ctx); }
       if (target.dataset.action === "plus-only") { state.plusOnly = target.checked; state.shown = PAGE; paint(ctx); }
     });
     delegate(root, "input", "#desk-confirm", (event, target) => { state.confirm = target.value; });

@@ -46,6 +46,7 @@ impl Request {
             take_profit_percent: self.take_profit_percent,
             max_hold_seconds: self.hold_minutes.saturating_mul(60),
             note: note.into(),
+            options: crate::trading::EntryOptions::default(),
         }
     }
 }

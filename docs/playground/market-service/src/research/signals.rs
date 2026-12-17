@@ -615,7 +615,13 @@ fn compact_checkup(checkup: &Value) -> Option<Value> {
     let tones: serde_json::Map<String, Value> = items.iter()
         .filter_map(|item| Some((item["key"].as_str()?.to_owned(), item["tone"].clone())))
         .collect();
-    Some(json!({"plus": checkup["plus"], "minus": checkup["minus"], "tones": tones, "facts": checkup["facts"]}))
+    Some(json!({
+        "plus": checkup["plus"],
+        "minus": checkup["minus"],
+        "tones": tones,
+        "decision": checkup["decision"],
+        "facts": checkup["facts"],
+    }))
 }
 
 pub async fn supervise(signals: Arc<Signals>, mut stop: watch::Receiver<bool>) {

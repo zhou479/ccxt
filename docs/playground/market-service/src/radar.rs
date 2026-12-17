@@ -162,6 +162,23 @@ impl Radar {
         self.with(|state| state.snapshot(now, events, min_turnover))
     }
 
+    /// 合约是否已进入币安下架排期（交割时间早于 2100 年永续标记），用于体检与风控一票否决。
+    pub fn is_delisting(&self, symbol: &str) -> bool {
+        let now = now_ms();
+        self.with(|state| state.contracts.get(symbol).is_some_and(|contract| contract.delisting(now)))
+    }
+
+    /// 全市场最近 5 分钟内涨跌幅超过自身正常波动 3 倍（`|z| ≥ 3`）的并发异动合约数。
+    pub fn market_spike_count_5m(&self) -> usize {
+        self.with(|state| {
+            state
+                .series
+                .values()
+                .filter(|series| series.window(5).and_then(|(_, z)| z).is_some_and(|z| z.abs() >= Z_THRESHOLD))
+                .count()
+        })
+    }
+
     fn event(&self, kind: &str, symbol: &str, reference: i64, detail: Value) {
         if let Err(error) = self.store.save_radar_event(kind, symbol, reference, now_ms(), &detail) {
             eprintln!("异动雷达：记录事件失败：{error}");

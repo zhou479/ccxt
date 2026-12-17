@@ -40,6 +40,7 @@ use crate::store::Store;
 use exchange::*;
 use guard::Pause;
 pub use records::*;
+pub(crate) use execute::net_risk_reward;
 pub use settings::*;
 
 /// 对外暴露单笔已结束交易的净盈亏计算（优先采用交易所事后核账结果），供离线复盘报告复用。
@@ -203,6 +204,9 @@ impl Trader {
         crate::store::write_private_json(&self.store.trading_account_path(), &SavedMode { mode: change.mode })
             .map_err(|_| "无法保存下单模式。")?;
         *account = next;
+        self.invalidate_reconciliation().await;
+        self.notified.lock().await.clear();
+        *self.overview_cache.lock().await = None;
         self.invalidate_balance().await;
         Ok(())
     }
@@ -434,7 +438,7 @@ impl Trader {
         guard::loss_since(&self.account_trades_since(account, today), today)
     }
 
-    /// 不能开新仓的原因：手动暂停、当天亏损达到上限、对账发现止损单缺失。
+    /// 开仓检查包括手动暂停、当天亏损上限、对账有效期与严重问题。
     async fn entry_block(&self, account: &Account) -> Option<String> {
         if let Some(pause) = self.pause.lock().await.as_ref() {
             return Some(format!("已暂停开新仓（{}），请在「交易保护」点「恢复开仓」后再下单。", pause.reason));
@@ -446,9 +450,9 @@ impl Trader {
                 "今天（北京时间）已实现亏损 {loss:.2} USDT，达到每日上限 {limit} USDT，暂停开新仓，明天 0 点自动恢复。"
             ));
         }
+        account.exchange.as_ref()?;
         let report = self.reconciliation.lock().await;
-        let critical = report["issues"].as_array().and_then(|issues| issues.iter().find(|issue| issue["level"] == "critical"));
-        critical.map(|issue| format!("对账发现严重问题，暂停开新仓：{}", issue["message"].as_str().unwrap_or("请核对交易所持仓。")))
+        reconcile::entry_block(&report, now_ms())
     }
 
     async fn guard_status(&self, account: &Account) -> Value {
@@ -668,6 +672,7 @@ mod tests {
             take_profit_percent: 2.0,
             max_hold_seconds: 600,
             note: String::new(),
+            options: EntryOptions::default(),
         };
         assert!(Trader::check_intent(&trader_settings, &intent).unwrap_err().contains("强平"));
         intent.stop_loss_percent = 2.0;
@@ -678,6 +683,62 @@ mod tests {
 
     fn notifier() -> Arc<Notifier> {
         Arc::new(Notifier::new().unwrap())
+    }
+
+    #[test]
+    fn margin_must_be_known_and_include_headroom() {
+        assert!(execute::check_margin(None, 10.0).is_err());
+        assert!(execute::check_margin(Some(10.99), 10.0).is_err());
+        assert_eq!(execute::check_margin(Some(11.0), 10.0).unwrap(), 11.0);
+    }
+
+    #[test]
+    fn missing_position_data_is_not_a_confirmed_zero() {
+        let mut row = json!({"symbol":"BTCUSDT", "positionSide":"SHORT", "positionAmt":"-0.01"});
+        assert!(validate_positions(&[]).is_ok());
+        assert!(execution_from_position(&[], "BTCUSDT", "SHORT").unwrap().is_none());
+        assert!(validate_positions(std::slice::from_ref(&row)).is_ok());
+        assert!(execution_from_position(std::slice::from_ref(&row), "BTCUSDT", "SHORT").is_err());
+        row["entryPrice"] = json!("1000");
+        let filled = execution_from_position(std::slice::from_ref(&row), "BTCUSDT", "SHORT").unwrap().unwrap();
+        assert_eq!((filled.filled, filled.quote), (0.01, 10.0));
+        assert!(validate_positions(&[row.clone(), row.clone()]).is_err());
+        for amount in [json!("bad"), json!("NaN"), Value::Null, json!("0.01")] {
+            row["positionAmt"] = amount;
+            assert!(validate_positions(std::slice::from_ref(&row)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_failure_cannot_reopen_the_entry_gate() {
+        let demo = settings(&[("PLAYGROUND_TRADING_MODE", "demo"), ("BINANCE_DEMO_API_KEY", "k"), ("BINANCE_DEMO_API_SECRET", "s")]);
+        let trader = Trader::new(demo, Arc::new(Store::open_memory().unwrap()), Arc::new(Binance::new()), notifier());
+        let account = trader.account.read().await;
+        let now = now_ms();
+        for report in [
+            json!({"time": now, "issues": [{"level": "critical"}]}),
+            guard::report(now, &[], Some("网络超时")),
+            Value::Null,
+            guard::report(now - 3 * RECONCILE_INTERVAL_MS - 1, &[], None),
+            guard::report(now + 60_000, &[], None),
+            json!({"time": now, "ok": true}),
+            json!({"time": now, "ok": false, "issues": []}),
+            json!({"time": now, "ok": true, "issues": [{"level": "unknown"}]}),
+        ] {
+            *trader.reconciliation.lock().await = report.clone();
+            assert!(trader.entry_block(&account).await.is_some(), "错误放行 {report}");
+        }
+        for report in [
+            guard::report(now, &[], None),
+            json!({"time": now, "ok": false, "issues": [{"level": "warning"}]}),
+        ] {
+            *trader.reconciliation.lock().await = report;
+            assert_eq!(trader.entry_block(&account).await, None);
+        }
+        *trader.last_reconcile.lock().await = now;
+        trader.invalidate_reconciliation().await;
+        assert!(trader.entry_block(&account).await.is_some());
+        assert_eq!(*trader.last_reconcile.lock().await, 0);
     }
 
     #[tokio::test]
@@ -749,7 +810,7 @@ mod tests {
         let intent = OrderIntent {
             strategy_id: "test".into(), strategy_name: "测试策略".into(), symbol: "BTCUSDT".into(),
             side: Side::Long, notional: 20.0, leverage: 2, stop_loss_percent: 1.0,
-            take_profit_percent: 1.0, max_hold_seconds: 300, note: String::new(),
+            take_profit_percent: 1.0, max_hold_seconds: 300, note: String::new(), options: EntryOptions::default(),
         };
         assert!(!blocks_entry(&json!({"symbol":"BTCUSDT","hedged":true,"side":"short"}), &intent));
         assert!(blocks_entry(&json!({"symbol":"BTCUSDT","hedged":true,"side":"long"}), &intent));
@@ -796,6 +857,8 @@ mod tests {
             excluded: false,
             verification: None,
             exit_seen_at: None,
+            breakeven_1r: false,
+            breakeven_moved: false,
         };
         store.save_trade(&trade.to_value()).unwrap();
         let active = store.active_trades().unwrap();
@@ -872,8 +935,14 @@ mod tests {
         assert_eq!(loaded.mode, Mode::Demo);
         assert_ne!(loaded.api_key, "fixture-key");
         let trader = Trader::new(loaded, store, Arc::new(Binance::new()), notifier());
+        *trader.reconciliation.lock().await = guard::report(now_ms(), &[], None);
+        *trader.last_reconcile.lock().await = now_ms();
+        trader.notified.lock().await.insert("old".into());
         let revision = trader.account.read().await.revision.to_string();
         trader.change_mode(ModeChange { mode: Mode::Off, account_revision: revision, confirm: None }).await.unwrap();
+        assert!(trader.reconciliation.lock().await.is_null());
+        assert!(trader.notified.lock().await.is_empty());
+        assert_eq!(*trader.last_reconcile.lock().await, 0);
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved, json!({"mode": "off"}));
         assert!(!Settings::has_legacy_keys(&path));
@@ -888,6 +957,10 @@ mod tests {
         let unknown = |kind: &str, message: &str| classify(&ExchangeError::new(kind, message)).unknown;
         assert!(unknown("RequestTimeout", "binanceusdm timed out"));
         assert!(unknown("ExchangeNotAvailable", "503"));
+        for code in [-1000, -1001, -1006, -1007] {
+            assert!(unknown("ExchangeError", &format!("binanceusdm {}", json!({"code":code,"msg":"error"}))));
+        }
+        assert!(!unknown("InvalidOrder", r#"binanceusdm {"code":-10070,"msg":"bad price"}"#));
         assert!(unknown("ExchangeError", r#"binanceusdm {"code":-1007,"msg":"Timeout waiting for response from backend server. Send status unknown; execution status unknown."}"#));
         assert!(!unknown("InsufficientFunds", r#"binanceusdm {"code":-2019,"msg":"Margin is insufficient."}"#));
         assert!(!unknown("InvalidOrder", "bad price"));
@@ -922,6 +995,23 @@ mod tests {
         let bids = [(99.0, 2.0), (98.0, 2.0)];
         assert!((fill_estimate(&bids, 3.0, 98.0, false).unwrap() - (198.0 + 98.0) / 3.0).abs() < 1e-9);
         assert_eq!(fill_estimate(&bids, 3.0, 98.5, false), Err(2.0));
+        // DepthFit：吃不满时按可成交量的 95% 重试，能吃满。
+        assert!(fill_estimate(&asks, 2.0 * 0.95, 101.0, true).is_ok());
+    }
+
+    #[test]
+    fn net_risk_reward_subtracts_round_trip_fees_and_slippage() {
+        use execute::{net_risk_reward, round_trip_cost_percent};
+        // 无滑点：成本 0.10%，止损 2% / 止盈 4% → (4 − 0.1) / (2 + 0.1) ≈ 1.857。
+        let cost = round_trip_cost_percent(0.0);
+        assert!((cost - 0.10).abs() < 1e-12);
+        assert!((net_risk_reward(2.0, 4.0, cost) - 3.9 / 2.1).abs() < 1e-9);
+        // 入场滑点 0.1% → 成本 0.35%，止损 1% / 止盈 1.5% 只剩约 0.85，不过 1.5 门槛。
+        let cost = round_trip_cost_percent(0.1);
+        assert!((cost - 0.35).abs() < 1e-12);
+        assert!(net_risk_reward(1.0, 1.5, cost) < 1.0);
+        // 负滑点（价格更好）不算收益。
+        assert_eq!(round_trip_cost_percent(-0.2), 0.10);
     }
 
     #[test]

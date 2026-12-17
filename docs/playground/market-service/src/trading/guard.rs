@@ -20,8 +20,6 @@ const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 /// 北京时间相对 UTC 的偏移。
 const BEIJING_OFFSET: i64 = 8 * HOUR;
-/// 刚开仓的交易可能还在挂保护单，这段时间内不对账。
-const SETTLING_MS: i64 = 30_000;
 /// 持仓数量和记录相差超过这个比例才算不一致。
 const AMOUNT_TOLERANCE: f64 = 0.01;
 
@@ -337,35 +335,53 @@ fn order_type(order: &Value) -> &str {
     order["orderType"].as_str().or_else(|| order["type"].as_str()).unwrap_or_default()
 }
 
-/// 比对本地进行中的交易和交易所的持仓、普通挂单、条件单（algo order），返回所有不一致。
-pub fn reconcile(trades: &[Trade], positions: &[Value], orders: &[Value], algos: &[Value], now: i64) -> Vec<Issue> {
+/// 只认本策略登记的那张条件单，普通挂单和同方向手动单不能替它作证。
+fn covers_position(trade: &Trade, held: f64, algos: &[Value]) -> bool {
+    let (Some(id), Some(stop)) = (trade.order_id("stop-loss"), trade.stop_loss) else { return false; };
+    let side = if trade.hedged { trade.side.position_side() } else { "BOTH" };
+    algos.iter().any(|order| {
+        order["symbol"] == trade.symbol
+            && order["positionSide"] == side
+            && order["orderType"] == "STOP_MARKET"
+            && order["algoStatus"] == "NEW"
+            && order["workingType"] == "MARK_PRICE"
+            && text(&order["side"]).eq_ignore_ascii_case(trade.side.exit())
+            && super::order_id(&order["algoId"]).as_deref() == Some(id.as_str())
+            && number(&order["quantity"]).is_some_and(|qty| qty >= held)
+            && (trade.hedged || order["reduceOnly"] == true)
+            // 与发单回读使用相同的触发价容差，允许交易所按价格步长取整。
+            && stop > 0.0
+            && number(&order["triggerPrice"]).is_some_and(|price| (price - stop).abs() <= stop * 0.002)
+    })
+}
+
+/// 对账与发单、挂保护单使用同一把交易所客户端锁。锁释放后仍在过渡状态时，先暂停新仓。
+pub fn reconcile(trades: &[Trade], positions: &[Value], orders: &[Value], algos: &[Value]) -> Vec<Issue> {
     let mut issues = Vec::new();
     let leg = |trade: &Trade| (trade.symbol.clone(), if trade.hedged { trade.side.position_side() } else { "BOTH" }.to_owned());
     let tracked: Vec<(String, String)> = trades.iter().map(leg).collect();
     let pending: Vec<&Value> = orders.iter().chain(algos).collect();
-    for trade in trades.iter().filter(|trade| trade.status == "open" && now - trade.opened_at >= SETTLING_MS) {
+    for trade in trades {
         let (symbol, side) = leg(trade);
-        let held: f64 = positions
-            .iter()
-            .filter(|row| text(&row["symbol"]) == symbol && text(&row["positionSide"]) == side)
-            .filter_map(|row| number(&row["positionAmt"]))
-            .sum::<f64>()
-            .abs();
-        // 仓位已经没了：后台检查会处理止损止盈触发，这里不重复报警。
-        if held == 0.0 {
+        let issue = |level, kind, message: String| Issue { level, kind, symbol: symbol.clone(), position_side: side.clone(), message };
+        let amount = super::position_value(positions, &symbol, &side, "positionAmt");
+        let held = amount.abs();
+        if trade.status != "open" {
+            let reason = if trade.status == "closing" { "平仓尚未完成" } else { "开仓结果待核对" };
+            issues.push(issue("critical", "unsettled", format!("{symbol} {reason}，当前持仓 {held}，暂停开新仓。")));
             continue;
         }
-        let issue = |level, kind, message: String| Issue { level, kind, symbol: symbol.clone(), position_side: side.clone(), message };
-        if (held - trade.amount).abs() > trade.amount * AMOUNT_TOLERANCE {
-            issues.push(issue("critical", "amount", format!("{symbol} 交易所持仓 {held}，本地记录 {}，已暂停开新仓，请核对。", trade.amount)));
+        if held == 0.0 || trade.exit_seen_at.is_some() {
+            issues.push(issue("critical", "pending-exit", format!("{symbol} 持仓变化待后台确认，暂停开新仓。")));
+            continue;
         }
-        let own: Vec<&&Value> = pending.iter().filter(|order| text(&order["symbol"]) == symbol && text(&order["positionSide"]) == side).collect();
-        let has_take = own.iter().any(|order| order_type(order).contains("TAKE_PROFIT"));
-        let has_stop = own.iter().any(|order| { let kind = order_type(order); kind.contains("STOP") && !kind.contains("TAKE_PROFIT") });
-        if !has_stop {
-            issues.push(issue("critical", "missing-stop", format!("{symbol} 有持仓但交易所里找不到止损单，已暂停开新仓，请立即核对。")));
+        if amount * trade.side.sign() < 0.0 || (held - trade.amount).abs() > trade.amount * AMOUNT_TOLERANCE {
+            issues.push(issue("critical", "amount", format!("{symbol} 交易所持仓 {amount}，本地记录 {}，已暂停开新仓，请核对。", trade.amount * trade.side.sign())));
         }
-        if !has_take {
+        if !covers_position(trade, held, algos) {
+            issues.push(issue("critical", "missing-stop", format!("{symbol} {side} 无法确认策略止损覆盖全部持仓 {held}，请立即核对条件单编号、方向、数量和标记价触发设置。")));
+        }
+        if !pending.iter().any(|order| order["symbol"] == symbol && order["positionSide"] == side && order_type(order).contains("TAKE_PROFIT")) {
             issues.push(issue("warning", "missing-take", format!("{symbol} 有持仓但交易所里找不到止盈单。")));
         }
     }
@@ -461,10 +477,70 @@ mod tests {
         assert_eq!(loss_since([&winning], 50), 0.0);
     }
 
+    fn protected_trade() -> Trade {
+        trade(json!({"status":"open", "stopLoss":98.0, "orders":[{
+            "kind":"stop-loss", "side":"sell", "amount":0.01, "triggerPrice":98.0,
+            "exchangeId":"42", "status":"placed", "time":1
+        }]}))
+    }
+
+    fn stop_order() -> Value {
+        json!({"symbol":"BTCUSDT","positionSide":"LONG","orderType":"STOP_MARKET","side":"SELL",
+            "algoId":42,"algoStatus":"NEW","workingType":"MARK_PRICE","triggerPrice":"98","quantity":"0.010"})
+    }
+
+    #[test]
+    fn only_the_recorded_full_size_mark_price_stop_protects_a_position() {
+        let open = protected_trade();
+        let positions = [json!({"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.01"})];
+        let blocked = |order| reconcile(std::slice::from_ref(&open), &positions, &[], &[order])
+            .iter().any(|issue| issue.level == "critical");
+        assert!(!blocked(stop_order()));
+        for (field, value) in [
+            ("quantity", json!("0.001")), ("quantity", json!("0.00999")), ("quantity", Value::Null),
+            ("algoId", json!("43")), ("side", json!("BUY")), ("workingType", json!("CONTRACT_PRICE")),
+            ("algoStatus", json!("CANCELED")), ("orderType", json!("TRAILING_STOP_MARKET")),
+            ("triggerPrice", json!("88")), ("triggerPrice", Value::Null), ("positionSide", json!("SHORT")),
+        ] {
+            let mut bad = stop_order();
+            bad[field] = value;
+            assert!(blocked(bad), "错误放行 {field}");
+        }
+        assert!(reconcile(&[open], &positions, &[stop_order()], &[]).iter().any(|i| i.level == "critical"));
+    }
+
+    #[test]
+    fn short_stop_requires_buy_and_accepts_numeric_string_ids() {
+        let mut short = protected_trade();
+        short.side = Side::Short;
+        short.stop_loss = Some(102.0);
+        let positions = [json!({"symbol":"BTCUSDT","positionSide":"SHORT","positionAmt":"-0.01"})];
+        let mut stop = stop_order();
+        stop["positionSide"] = json!("SHORT");
+        stop["triggerPrice"] = json!("102");
+        stop["algoId"] = json!("42");
+        assert!(!covers_position(&short, 0.01, &[stop.clone()]));
+        stop["side"] = json!("BUY");
+        let issues = reconcile(&[short], &positions, &[], &[stop]);
+        assert_eq!(issues.len(), 1);
+        assert_eq!((issues[0].kind, issues[0].level), ("missing-take", "warning"));
+    }
+
+    #[test]
+    fn unsettled_trades_and_unprotected_residuals_block_entry() {
+        let positions = [json!({"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"0.002"})];
+        for status in ["closing", "checking", "opening", "open"] {
+            let pending = trade(json!({"status":status,"openedAt":99_999,"amount":0.002}));
+            let issues = reconcile(&[pending], &positions, &[], &[]);
+            assert!(issues.iter().any(|i| i.level == "critical"), "错误放行 {status}");
+        }
+        assert!(reconcile(&[protected_trade()], &[], &[], &[]).iter().any(|i| i.level == "critical"));
+    }
+
     #[test]
     fn reconciliation_flags_missing_protection_and_untracked_positions() {
-        let open = trade(json!({"status": "open", "openedAt": 0}));
-        let fresh = trade(json!({"id": "fresh", "symbol": "ETHUSDT", "status": "open", "openedAt": 90_000}));
+        let open = protected_trade();
+        let fresh = trade(json!({"id": "fresh", "symbol": "ETHUSDT", "status": "open", "amount": 0.5, "openedAt": 90_000}));
         let positions = vec![
             json!({"symbol": "BTCUSDT", "positionSide": "LONG", "positionAmt": "0.01"}),
             json!({"symbol": "ETHUSDT", "positionSide": "LONG", "positionAmt": "0.5"}),
@@ -473,18 +549,19 @@ mod tests {
         ];
         let algos = vec![json!({"symbol": "BTCUSDT", "positionSide": "LONG", "orderType": "TAKE_PROFIT_MARKET"})];
         let orders = vec![json!({"symbol": "DOGEUSDT", "positionSide": "LONG", "type": "LIMIT"})];
-        let issues = reconcile(&[open.clone(), fresh], &positions, &orders, &algos, 100_000);
+        let issues = reconcile(&[open.clone(), fresh], &positions, &orders, &algos);
         let kinds: Vec<_> = issues.iter().map(|issue| (issue.kind, issue.symbol.as_str())).collect();
-        // 刚开仓的 ETHUSDT 还在挂保护单，不报警。
-        assert_eq!(kinds, vec![("missing-stop", "BTCUSDT"), ("untracked-position", "SOLUSDT"), ("untracked-order", "DOGEUSDT")]);
+        // 发单与对账串行，刚开仓也必须已经挂好止损。
+        assert_eq!(kinds, vec![("missing-stop", "BTCUSDT"), ("missing-stop", "ETHUSDT"), ("missing-take", "ETHUSDT"),
+            ("untracked-position", "SOLUSDT"), ("untracked-order", "DOGEUSDT")]);
         assert_eq!(issues[0].level, "critical");
         // 止损在、数量对：没有问题。
-        let protected = vec![algos[0].clone(), json!({"symbol": "BTCUSDT", "positionSide": "LONG", "orderType": "STOP_MARKET"})];
-        assert!(reconcile(std::slice::from_ref(&open), &positions[..1], &[], &protected, 100_000).is_empty());
+        let protected = vec![algos[0].clone(), stop_order()];
+        assert!(reconcile(std::slice::from_ref(&open), &positions[..1], &[], &protected).is_empty());
         // 数量差太多。
         let bigger = vec![json!({"symbol": "BTCUSDT", "positionSide": "LONG", "positionAmt": "0.02"})];
-        let issues = reconcile(&[open], &bigger, &[], &protected, 100_000);
-        assert_eq!(issues.iter().map(|issue| issue.kind).collect::<Vec<_>>(), vec!["amount"]);
+        let issues = reconcile(&[open], &bigger, &[], &protected);
+        assert_eq!(issues.iter().map(|issue| issue.kind).collect::<Vec<_>>(), vec!["amount", "missing-stop"]);
         assert_eq!(report(1, &issues, None)["ok"], false);
     }
 
