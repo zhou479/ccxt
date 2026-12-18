@@ -10,14 +10,17 @@ const WINDOW: i64 = 30_000;
 const BUCKET: i64 = 5_000;
 const MIN_ACTIVE_SECONDS: usize = 15;
 const MAX_TOP_SHARE: f64 = 0.35;
-const MAX_PULLBACK: f64 = 0.38;
-const MAX_EXTENSION: f64 = 2.;
+pub(crate) const MAX_PULLBACK: f64 = 0.38;
+pub(crate) const MAX_EXTENSION: f64 = 2.;
 const MIN_NET_SHARE: f64 = 0.10;
 const MAX_AGE: i64 = 45_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Evidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_ms: Option<u64>,
+    reused_groups: usize,
     trigger_at: i64,
     origin: f64,
     trigger: f64,
@@ -197,20 +200,42 @@ impl Window {
 
 pub async fn collect(binance: &Binance, event: &Value, at: i64) -> Evidence {
     let mut e = Evidence::new(event);
-    // 利用原强平归档等待期，给交易所聚合数据留出延迟，不额外固定等一轮复查。
-    let wait = at + 4000 - now_ms();
+    // 首检保留交易所发布延迟和至少一秒触发后窗口。复查继续按原口径采样。
+    let first = event["triggerTime"].is_null();
+    let wait = at + VOLUME_DELAY_MS + if first { 1000 } else { 2000 } - now_ms();
     if wait > 0 {
         tokio::time::sleep(Duration::from_millis(wait as u64)).await;
     }
     let end = now_ms() - VOLUME_DELAY_MS;
     let mut window = Window::default();
     let symbol = event["symbol"].as_str().unwrap_or_default();
-    let request = binance.visit_trades(symbol, end - WINDOW, end, 4, |t| window.push(&e, end, t));
+    let start = std::time::Instant::now();
+    let (cursor, cached) = if first {
+        binance.cached_prefix(symbol, end - WINDOW, end)
+    } else {
+        (end - WINDOW, Vec::new())
+    };
+    e.reused_groups = cached.len();
+    let request = async {
+        // 缓存与增量同样查连续性，总窗口仍受原 4 页上限约束，超限或断档绝不拼接放行。
+        let mut add = |t: &AggregateTrade| {
+            window.push(&e, end, t)?;
+            (window.flow.groups < 4000).then_some(())
+        };
+        for t in &cached {
+            add(t).ok_or(crate::binance::UpstreamError::Unavailable)?;
+        }
+        if cursor < end {
+            binance.visit_trades(symbol, cursor, end, 4, add).await?;
+        }
+        Ok::<_, crate::binance::UpstreamError>(())
+    };
     match tokio::time::timeout(Duration::from_secs(3), request).await {
         Ok(Ok(())) => window.finish(end, &mut e),
         Ok(Err(_)) => e.missing = Some("聚合成交不可用、断档或超过 4 页，等待复查"),
         Err(_) => e.missing = Some("聚合成交请求超时，等待复查"),
     }
+    e.request_ms = Some(start.elapsed().as_millis() as u64);
     e.normalize_volume(event);
     e
 }

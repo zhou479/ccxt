@@ -1,5 +1,6 @@
 //! 观察任务只持有策略参数与公开行情。每个时点模拟两条互斥路径，无账户、无订单。
 //! 采样与补算独立运行。过期的盘口不能补拍，已经冻结的计划可以在重启后继续复盘。
+pub(crate) mod ledger;
 mod replay;
 pub(crate) mod summary;
 
@@ -16,7 +17,7 @@ use crate::history::History;
 use crate::radar::Radar;
 use crate::research::fetcher::Fetcher;
 use crate::store::{Result, Store};
-use crate::trading::{fill_estimate, round_trip_cost_percent};
+use crate::trading::planning::Depth;
 use crate::{checkup, now_ms};
 
 const MINUTE: i64 = 60_000;
@@ -90,13 +91,20 @@ impl Tracker {
                 .await
                 .ok();
             let now = now_ms();
-            snapshot(
+            let mut s = snapshot(
                 &job.event,
                 &config,
                 book.as_ref().filter(|_| now - requested <= 5000),
                 start,
                 now,
-            )
+            );
+            s["depthMs"] = json!((now - requested).max(0));
+            if job.slot == 0 {
+                if let Some(t) = s["checkup"]["checkedAt"].as_i64() {
+                    s["dispatchMs"] = json!((start - t).max(0));
+                }
+            }
+            s
         })
         .await;
         let snapshot = result.ok().filter(|_| now_ms() <= job.due + GRACE);
@@ -154,7 +162,7 @@ fn recheck(event: &Value, mut facts: checkup::Facts) -> Value {
     next
 }
 
-fn due_jobs(store: &Store, now: i64) -> Result<Vec<Job>> {
+fn due_jobs(store: &Store, now: i64, first: bool) -> Result<Vec<Job>> {
     let db = store.db()?;
     db.execute("UPDATE spike_observation SET status='missed',reason='错过采样窗口或首检未完成' WHERE status='waiting' AND due<?",[now-GRACE])?;
     let mut q = db.prepare_cached(
@@ -162,10 +170,10 @@ fn due_jobs(store: &Store, now: i64) -> Result<Vec<Job>> {
             (SELECT json_extract(p.snapshot,'$.checkup') FROM spike_observation p
              WHERE p.alert=s.alert AND p.slot<s.slot AND p.snapshot IS NOT NULL ORDER BY p.slot DESC LIMIT 1)
         FROM spike_observation s JOIN monitor_alert a ON a.id=s.alert
-        WHERE s.status='waiting' AND s.due<=? AND json_extract(a.event,'$.context.checkup.decision.action') IS NOT NULL
+        WHERE s.status='waiting' AND s.due<=? AND (s.slot=0)=? AND json_extract(a.event,'$.context.checkup.decision.action') IS NOT NULL
         ORDER BY s.due LIMIT 2",
     )?;
-    let mut rows = q.query([now])?;
+    let mut rows = q.query(params![now,first])?;
     let mut jobs = Vec::new();
     while let Some(row) = rows.next()? {
         // 只在复查副本里继承上一时点的峰值与终止决定，跨重启、缺样仍然有效。
@@ -189,9 +197,11 @@ fn due_jobs(store: &Store, now: i64) -> Result<Vec<Job>> {
 }
 
 pub async fn supervise(tracker: Arc<Tracker>, mut stop: watch::Receiver<bool>) {
-    let sample = async {
+    // 首检盘口与复查分开取任务。慢复查不会占住首检的两个位置，仍共享原来的限频客户端池。
+    let tracker = tracker.as_ref();
+    let sample = |first: bool| async move {
         loop {
-            match due_jobs(&tracker.store, now_ms()) {
+            match due_jobs(&tracker.store, now_ms(), first) {
                 Ok(jobs) => {
                     let mut jobs = jobs.into_iter();
                     let run = |job: Option<Job>| async {
@@ -205,14 +215,18 @@ pub async fn supervise(tracker: Arc<Tracker>, mut stop: watch::Receiver<bool>) {
                 }
                 Err(e) => eprintln!("读取观察队列失败 {e}"),
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = tracker.store.checkup_ready(), if first => {},
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            }
         }
     };
     if !*stop.borrow() {
         tokio::select! {
             _=stop.changed()=>{},
-            _=sample=>{},
-            _=replay::run(&tracker)=>{},
+            _=sample(true)=>{},
+            _=sample(false)=>{},
+            _=replay::run(tracker)=>{},
         }
     }
 }
@@ -260,7 +274,7 @@ fn snapshot(event: &Value, config: &Config, book: Option<&Value>, start: i64, no
         }
         leg
     };
-    json!({"version":1,"symbol":event["symbol"],"alertPrice":event["price"],"change":event["change"],
+    json!({"version":1,"planVersion":"1.2","symbol":event["symbol"],"alertPrice":event["price"],"change":event["change"],
         "startedAt":start,"at":now,"latencyMs":age,"end":now+config.order.hold_minutes as i64*MINUTE,
         "bookTime":book.and_then(|b|b["E"].as_i64()),"config":config,"checks":checks,"checkup":check,
         "chase":simulate(true),"fade":simulate(false)})
@@ -272,63 +286,28 @@ fn estimate(
     facts: &Value,
     buy: bool,
     follow: bool,
-) -> std::result::Result<Value, &'static str> {
+) -> std::result::Result<Value, String> {
     let book = book.ok_or("未取得公开盘口")?;
-    let levels = book[if buy { "asks" } else { "bids" }]
-        .as_array()
-        .ok_or("盘口缺档")?
-        .iter()
-        .map(|r| Some((number(&r[0]).filter(|v| *v > 0.)?, number(&r[1]).filter(|v| *v > 0.)?)))
-        .collect::<Option<Vec<_>>>()
-        .ok_or("盘口格式无效")?;
-    let best = levels.first().ok_or("盘口为空")?.0;
-    let bid = number(&book["bids"][0][0]).ok_or("缺少买价")?;
-    let ask = number(&book["asks"][0][0]).ok_or("缺少卖价")?;
-    if bid <= 0.
-        || bid >= ask
-        || levels
-            .windows(2)
-            .any(|w| if buy { w[0].0 > w[1].0 } else { w[0].0 < w[1].0 })
-    {
-        return Err("盘口价格异常");
-    }
-    let side = if buy {
-        crate::trading::Side::Long
-    } else {
-        crate::trading::Side::Short
+    let read = |key: &str| {
+        book[key].as_array().ok_or("盘口缺档")?.iter()
+            .map(|r| Some((number(&r[0])?, number(&r[1])?)))
+            .collect::<Option<Vec<_>>>().ok_or("盘口格式无效")
     };
-    let order = &config.order;
-    let mut qty = order.notional / best;
-    let limit = best * (1. + side.sign() * DEPTH_LIMIT);
-    for _ in 0..6 {
-        let price = match fill_estimate(&levels, qty, limit, buy) {
-            Ok(price) => price,
-            Err(available) if order.depth_fit && available > 0. => {
-                qty = available * 0.95;
-                continue;
-            }
-            Err(_) => return Err("1% 以内深度不足"),
-        };
-        let slip = ((price / best - 1.) * side.sign() * 100.).max(0.);
-        let cost = round_trip_cost_percent(slip);
-        let mut plan = desk::calc_with_cost(order, facts, price, side, follow, cost);
-        if qty * price > plan.notional * (1. + 1e-9) {
-            qty = plan.notional / price;
-            continue;
-        }
-        plan.notional = qty * price;
-        plan.risk_usdt = Some(plan.notional * (plan.stop_loss_percent + cost) / 100.);
-        let reason = plan
-            .problem
-            .clone()
-            .or_else(|| (plan.net_rr < order.min_net_rr).then(|| "净盈亏比不足".into()));
-        // 成交均价已含入场冲击，回放从该价格开始，仅再扣手续费和退出滑点预留。
-        return Ok(
-            json!({"plan":plan,"reason":reason,"best":best,"spreadPercent":(ask/bid-1.)*100.,
-            "slippage":slip,"remainingCost":cost-slip,"depthLimitPercent":DEPTH_LIMIT*100.}),
-        );
-    }
-    Err("缩量未收敛")
+    let (asks, bids) = (read("asks")?, read("bids")?);
+    let ask = asks.first().ok_or("缺少卖价")?.0;
+    let bid = bids.first().ok_or("缺少买价")?.0;
+    let (side, best, levels, opposite) = if buy {
+        (crate::trading::Side::Long, ask, &asks, &bids)
+    } else {
+        (crate::trading::Side::Short, bid, &bids, &asks)
+    };
+    let model = desk::model(&config.order, facts, side, follow);
+    let plan = model.quote(Depth {
+        best, limit: best * (1. + side.sign() * DEPTH_LIMIT), levels, opposite: Some(opposite),
+        tick: None, account_cap: config.order.notional,
+    }, |budget| Ok(budget / best))?;
+    Ok(json!({"plan":plan,"reason":plan.rejection(),"best":best,"spreadPercent":(ask/bid-1.)*100.,
+        "slippage":plan.entry_slip_percent,"remainingCost":plan.remaining_cost_percent,"depthLimitPercent":DEPTH_LIMIT*100.}))
 }
 
 /// 只在工作台的副本中替换体检。钉钉、原始告警和旧版信号样本仍保留首次判断。
@@ -404,11 +383,14 @@ pub fn timeline(store: &Store, alerts: &[Value]) -> Result<Value> {
                 let leg = &s[name];
                 json!({"admitted":leg["admitted"],"reason":leg["reason"],"side":leg["side"],
                     "price":leg["plan"]["price"],"stop":leg["plan"]["stopLoss"],"take":leg["plan"]["takeProfit"],
-                    "rr":leg["plan"]["netRr"],"outcome":result[name]})
+                    "rr":leg["plan"]["netRr"],"outcome":result[name],
+                    "notional":leg["plan"]["notional"],"risk":leg["plan"]["riskUsdt"],"reward":leg["plan"]["rewardUsdt"],
+                    "sizeBasis":leg["plan"]["sizeBasis"],"space":leg["plan"]["spacePercent"]})
             };
             let facts = &s["checkup"]["facts"];
             let mut item = json!({"slot":slot,"status":status,"reason":reason});
             if !s.is_null() {
+                item["planVersion"] = s["planVersion"].clone();
                 item["at"] = s["at"].clone();
                 item["latencyMs"] = s["latencyMs"].clone();
                 item["decision"] = s["checkup"]["decision"].clone();

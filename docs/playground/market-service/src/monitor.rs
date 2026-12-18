@@ -25,7 +25,7 @@ use crate::strategy::{Detection, Move, PendingCheck, PriceWindow, Rule, Sample, 
 
 const CHECK_LIMIT: usize = 100;
 const CHECK_CONCURRENCY: usize = 2;
-/// 同时进行的告警体检数（每次体检要等几秒强平存档落库）。
+/// 同时进行的告警体检数。
 const CONTEXT_CONCURRENCY: usize = 3;
 const MAX_QUEUE_AGE: i64 = 15_000;
 /// 每隔这么久清理一次 30 天前的旧记录。
@@ -239,10 +239,19 @@ impl Monitor {
                 self.contexts.spawn(async move {
                     let symbol = event["symbol"].as_str().unwrap_or_default().to_owned();
                     let time = event["time"].as_i64().unwrap_or_default();
-                    let (ratios, facts) =
-                        tokio::join!(binance.ratios(&symbol, time), checkup::gather(&binance, history, radar, &event));
-                    let mut context = json!(ratios);
+                    // 辅助多空比不参与准入，体检完成后不再为慢接口排队。优先调度核心指标。
+                    let mut ratios = std::pin::pin!(binance.ratios(&symbol, time));
+                    let gather = checkup::gather(&binance, history, radar, &event);
+                    tokio::pin!(gather);
+                    let (mut context, facts) = tokio::select! {
+                        biased;
+                        facts = &mut gather => (json!({"turnover":null,"binanceAccounts":null,"binancePositions":null,"ratiosSkipped":true}), facts),
+                        ratios = &mut ratios => (json!(ratios), gather.await),
+                    };
                     context["checkup"] = checkup::report(&facts, event["change"].as_f64().unwrap_or_default() > 0.0);
+                    context["checkup"]["timing"]["queueMs"] = json!(context["checkup"]["timing"]["startLagMs"]
+                        .as_i64().unwrap_or(0).saturating_sub(event["confirmLagMs"].as_i64().unwrap_or(0)).max(0));
+                    context["checkup"]["timing"]["confirmMs"] = event["confirmLagMs"].clone();
                     (id, context)
                 });
             }
@@ -437,6 +446,8 @@ impl Monitor {
         event["kind"] = json!("market-spike");
         // 先标记版本。异步体检尚未返回或队列满时，也不能降级到旧版手动候选。
         event["checkupVersion"] = json!("1.1");
+        event["planVersion"] = json!("1.2");
+        event["confirmLagMs"] = json!((now_ms() - time).max(0));
         event["forecastDirection"] = json!(movement.forecast(latest));
         event["volume"] = json!(volume);
         if self

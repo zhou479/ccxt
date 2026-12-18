@@ -38,3 +38,6 @@ CREATE TABLE IF NOT EXISTS spike_observation (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS observation_due ON spike_observation(status, due);
 CREATE INDEX IF NOT EXISTS observation_time ON spike_observation(started);
+-- 准入通常很少。只索引真正准入的时点，按告警取第一次，避免刷页面时反复扫描全部快照。
+CREATE INDEX IF NOT EXISTS observation_admitted ON spike_observation(started DESC, alert, slot)
+    WHERE json_extract(snapshot,'$.chase.admitted')=1 OR json_extract(snapshot,'$.fade.admitted')=1;

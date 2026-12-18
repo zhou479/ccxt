@@ -78,29 +78,16 @@ pub struct Structure {
     pub atr: f64,
     pub follow: bool,
     pub target_rr: f64,
+    #[serde(default)]
+    pub pulse: Option<Pulse>,
 }
 
-impl Structure {
-    pub fn distances(self, price: f64, side: Side, leverage: u32) -> (f64, f64, Option<String>) {
-        let sign = side.sign();
-        let middle = (self.high + self.low) / 2.0;
-        let extreme = if side == Side::Short { self.high } else { self.low };
-        let (stop, cap, invalid) = if self.follow {
-            let distance = sign * (price - middle) / price * 100.0;
-            ((1.8 * self.atr).max(distance + 0.2), 4.5_f64, distance <= 0.0)
-        } else {
-            let distance = sign * (price - extreme) / price * 100.0;
-            (distance + 0.3_f64.max(0.5 * self.atr), 5.5_f64, distance < 0.0)
-        };
-        let stop = stop.max(0.8);
-        let cap = cap.min(70.0 / leverage.max(1) as f64);
-        let problem = if invalid {
-            Some(if self.follow { "已回到脉冲中点或越过中点，顺势条件失效。" } else { "价格已突破脉冲极值，反手条件失效。" }.to_owned())
-        } else if stop > cap {
-            Some(format!("结构止损需 {stop:.2}%，超过当前上限 {cap:.2}%，不压缩止损。"))
-        } else { None };
-        (stop, (stop * self.target_rr).clamp(1.5,25.0), problem)
-    }
+/// 复查可以更新已观测极值，但不能改变触发基准和首次触发价。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pulse {
+    pub origin: f64,
+    pub trigger: f64,
+    pub peak: f64,
 }
 
 /// 开仓附加选项，全部默认关闭，保证老策略行为不变。
@@ -113,7 +100,7 @@ pub struct EntryOptions {
     pub risk_usdt: f64,
     /// 扣除双边手续费与预估滑点后的净盈亏比门槛；0 表示不检查。
     pub min_net_rr: f64,
-    /// 浮盈达到 1R（止损距离）后，把交易所止损移到真实保本位（开仓价 ± 0.15%）。
+    /// 影子复盘计算净 1R 保本对照，不代表已在交易所修改止损。
     #[serde(rename = "breakeven1r")]
     pub breakeven_1r: bool,
 }

@@ -8,6 +8,7 @@
 //! - 平仓的数量每次都按交易所现在的持仓算，重试不会平多。
 
 use super::*;
+use super::planning::{Calc, Depth, Model};
 
 /// 「结果未知」的开仓单发出后，过了这么久交易所还查不到，才认定它没收到。
 const NOT_FOUND_GRACE_MS: i64 = 15_000;
@@ -90,7 +91,9 @@ impl Trader {
             let market = ensure_market(&mut core, &plan.unified).await?;
             Self::quote_plan(&mut core, settings, &intent, plan.unified, &market, shared_leverage).await?
         } else { plan };
-        let Plan { unified, tick, amount, expected_price, quote, quoted_at, limit, stop, target, .. } = plan;
+        let Plan { unified, tick, calc, quote, quoted_at, limit, .. } = plan;
+        let (amount, expected_price) = (calc.quantity, calc.price);
+        let (stop, target) = (calc.stop_loss_percent, calc.take_profit_percent);
         let reference = if intent.side == Side::Long {quote.ask} else {quote.bid};
         let dynamic = intent.options.structure.is_some();
 
@@ -116,12 +119,12 @@ impl Trader {
             hedged: true,
             account_fingerprint: account.fingerprint.clone(),
             amount,
-            notional: amount * reference,
+            notional: calc.notional,
             leverage: intent.leverage,
             entry_price: None,
             // 动态计划将绝对价格持久化。成交或重启后不能把告警距离平移到新价格。
-            stop_loss: dynamic.then_some(expected_price * (1.0 - intent.side.sign() * stop / 100.0)),
-            take_profit: dynamic.then_some(expected_price * (1.0 + intent.side.sign() * target / 100.0)),
+            stop_loss: dynamic.then_some(calc.stop_loss),
+            take_profit: dynamic.then_some(calc.take_profit),
             stop_loss_percent: stop,
             take_profit_percent: target,
             deadline: now + intent.max_hold_seconds as i64 * 1_000,
@@ -320,43 +323,22 @@ impl Trader {
         let reference = if buy { quote.ask } else { quote.bid };
         let limit = protected_price(buy, quote, settings.max_slippage_percent, tick);
         let book = order_book(core, &intent.symbol).await?;
-        let levels = if buy { &book.asks } else { &book.bids };
-        let mut depth_fitted = None;
-        let mut budget = if intent.options.risk_usdt > 0.0 {
-            // 先按最优价估算预算，再按真实深度收缩，避免用金额上限去试吃整本盘口。
-            price_terms(intent, reference, reference)?.3.min(settings.max_notional)
-        } else { intent.notional };
-        // 每次缩量都必须按新的吃单均价复算，数量向下取交易所步长。
-        for _ in 0..6 {
-            let amount = order_amount(core, &unified, market, budget, reference)?;
-            let expected_price = match fill_estimate(levels, amount, limit, buy) {
-                Ok(price) => price,
-                Err(available) if intent.options.depth_fit && available > 0.0 => {
-                    depth_fitted = Some(budget);
-                    budget = available * 0.95 * reference;
-                    continue;
-                }
-                Err(available) => return Err(format!("盘口太薄，保护价内可成交 {available}，需要 {amount}。")),
-            };
-            let (stop, target, cost, cap) = price_terms(intent, reference, expected_price)?;
-            let cap = cap.min(settings.max_notional);
-            let notional = amount * expected_price;
-            if (intent.options.risk_usdt > 0.0 || intent.strategy_id == crate::desk::ID) && notional > cap * (1.0 + 1e-10) {
-                budget = cap * reference / expected_price;
-                continue;
-            }
-            let net = net_risk_reward(stop,target,cost);
-            if intent.options.min_net_rr > 0.0 && net < intent.options.min_net_rr {
-                let min = intent.options.min_net_rr;
-                let needed = min * (stop + cost) + cost;
-                return Err(format!("双边成本约 {cost:.3}%，净盈亏比 {net:.2} 低于 {min}。按当前止损，毛止盈至少需 {needed:.2}%。"));
-            }
-            let margin = notional / f64::from(intent.leverage);
-            let available = check_margin(funds, margin)?;
-            return Ok(Plan { unified, tick, shared_leverage, quote, quoted_at, amount, limit, expected_price, notional,
-                margin, available, depth_fitted, stop, target });
+        let (levels, opposite) = if buy { (&book.asks, &book.bids) } else { (&book.bids, &book.asks) };
+        let depth = Depth {
+            best: reference, limit, levels,
+            opposite: (intent.strategy_id == crate::desk::ID).then_some(opposite.as_slice()),
+            tick: Some(tick), account_cap: settings.max_notional,
+        };
+        let calc = Model::from(intent).quote(depth, |budget| order_amount(core, &unified, market, budget, reference))?;
+        if let Some(reason) = &calc.problem {
+            return Err(reason.clone());
         }
-        Err("盘口估算未能满足金额或风险预算，请刷新再试。".into())
+        if !calc.meets_rr {
+            return Err(format!("按盘口均价计算，剩余成本约 {:.3}%，净盈亏比 {:.2} 低于 {}。毛止盈至少需 {:.2}%。",
+                calc.remaining_cost_percent, calc.net_rr, intent.options.min_net_rr, calc.required_target_percent));
+        }
+        let available = check_margin(funds, calc.margin)?;
+        Ok(Plan { unified, tick, shared_leverage, quote, quoted_at, limit, available, calc })
     }
 
     /// 对账结果太旧或上次失败时，开仓前现对一次。
@@ -594,7 +576,7 @@ impl Trader {
                 80.0 / intent.leverage as f64
             ));
         }
-        if !(0.1..=50.0).contains(&intent.take_profit_percent) {
+        if intent.options.structure.is_none() && !(0.1..=50.0).contains(&intent.take_profit_percent) {
             return Err("止盈幅度必须在 0.1% 到 50% 之间。".into());
         }
         if !(60..=86_400).contains(&intent.max_hold_seconds) {
@@ -925,103 +907,73 @@ pub(super) fn check_margin(available: Option<f64>, margin: f64) -> TradeResult<f
     Ok(available)
 }
 
-/// 同一笔盘口预估对应的止损、止盈、往返成本与金额上限。风险预算只约束预估损失。
-fn price_terms(intent: &OrderIntent, best: f64, price: f64) -> TradeResult<(f64,f64,f64,f64)> {
-    let (stop,target) = if let Some(model) = intent.options.structure {
-        let (s,t,problem) = model.distances(price,intent.side,intent.leverage);
-        if let Some(reason) = problem {return Err(reason);}
-        (s,t)
-    } else { (intent.stop_loss_percent,intent.take_profit_percent) };
-    let cost = round_trip_cost_percent((price/best - 1.0)*100.0*intent.side.sign());
-    let risk = intent.options.risk_usdt;
-    let cap = if risk > 0.0 { (risk * 100.0 / (stop + cost)).min(intent.notional) } else { intent.notional };
-    Ok((stop,target,cost,cap))
+impl From<&OrderIntent> for Model {
+    fn from(intent: &OrderIntent) -> Self {
+        Self {
+            side: intent.side, leverage: intent.leverage, notional: intent.notional,
+            fixed_stop: intent.stop_loss_percent, fixed_target: intent.take_profit_percent, options: intent.options,
+        }
+    }
 }
 
-/// 通过全部检查后的下单计划。
+/// 执行阶段保留最终一轮按盘口与精度计算的原始数值。只在展示时取整。
 pub(super) struct Plan {
-    pub stop: f64,
-    pub target: f64,
     pub unified: String,
     pub tick: f64,
-    /// 同一合约的另一方向已有仓位或挂单：杠杆共用，只核对不修改。
     pub shared_leverage: bool,
     pub quote: Quote,
     pub quoted_at: i64,
-    pub amount: f64,
     pub limit: f64,
-    /// 按现在的盘口吃完这笔数量的预估均价。
-    pub expected_price: f64,
-    pub notional: f64,
-    pub margin: f64,
-    /// 已核实的账户可用 USDT。
     pub available: f64,
-    /// DepthFit 缩过单时记下原始金额（USDT）。
-    pub depth_fitted: Option<f64>,
-}
-
-/// Taker 手续费率（%），开平各一次。
-pub(super) const TAKER_FEE_PERCENT: f64 = 0.05;
-
-/// 预估双边摩擦成本（%）：开平两次 taker 手续费 + 入场滑点 + 止损出场按 1.5 倍入场滑点预留。
-pub(crate) fn round_trip_cost_percent(entry_slippage_percent: f64) -> f64 {
-    TAKER_FEE_PERCENT * 2.0 + entry_slippage_percent.max(0.0) * 2.5
-}
-
-/// 净盈亏比：(止盈 − 成本) / (止损 + 成本)。
-pub(crate) fn net_risk_reward(stop_loss_percent: f64, take_profit_percent: f64, cost_percent: f64) -> f64 {
-    let risk = stop_loss_percent + cost_percent;
-    if risk <= 0.0 { 0.0 } else { (take_profit_percent - cost_percent) / risk }
+    pub calc: Calc,
 }
 
 impl Plan {
     pub(super) fn to_value(&self, intent: &OrderIntent, settings: &Settings) -> Value {
         let buy = intent.side.entry() == "buy";
         let best = if buy { self.quote.ask } else { self.quote.bid };
-        let sign = intent.side.sign();
-        let slippage = (self.expected_price / best - 1.0) * 100.0 * sign;
-        let cost = round_trip_cost_percent(slippage);
-        let net_rr = net_risk_reward(self.stop, self.target, cost);
-        let max_loss = self.notional * (self.stop + cost) / 100.0;
+        let c = &self.calc;
+        let max_loss = c.risk_usdt.unwrap_or_default();
         let mut warnings = Vec::new();
         if intent.options.risk_usdt > 0.0 {
             warnings.push(format!("风险预算 {} USDT，按预计成交价和成本估算。实际成交、跳价和资金费可能使亏损超出预算。",
                 guard::trim_number(intent.options.risk_usdt)));
         }
-        if let Some(original) = self.depth_fitted {
+        if let Some(original) = c.depth_fitted {
             warnings.push(format!(
                 "盘口较薄，已按 DepthFit 从 {} USDT 自动缩单至约 {} USDT。",
                 guard::trim_number(original),
-                guard::trim_number((self.notional * 100.0).round() / 100.0)
+                guard::trim_number((c.notional * 100.0).round() / 100.0)
             ));
         }
         json!({
             "symbol": intent.symbol,
             "side": intent.side,
             "mode": settings.mode,
-            "amount": self.amount,
+            "amount": c.quantity,
             "bestPrice": best,
             "limitPrice": self.limit,
-            "expectedPrice": self.expected_price,
-            "expectedSlippagePercent": (slippage * 10_000.0).round() / 10_000.0,
+            "expectedPrice": c.price,
+            "expectedSlippagePercent": (c.entry_slip_percent * 10_000.0).round() / 10_000.0,
             "maxSlippagePercent": settings.max_slippage_percent,
-            "notional": (self.notional * 100.0).round() / 100.0,
+            "notional": (c.notional * 100.0).round() / 100.0,
             "leverage": intent.leverage,
-            "margin": (self.margin * 100.0).round() / 100.0,
+            "margin": (c.margin * 100.0).round() / 100.0,
             "available": self.available,
-            "stopLoss": self.expected_price * (1.0 - sign * self.stop / 100.0),
-            "takeProfit": self.expected_price * (1.0 + sign * self.target / 100.0),
+            "stopLoss": c.stop_loss,
+            "takeProfit": c.take_profit,
             "maxHoldMinutes": intent.max_hold_seconds / 60,
             "confirmRequired": settings.mode == Mode::Live,
-            "estimatedCostPercent": (cost * 10_000.0).round() / 10_000.0,
-            "netRiskReward": (net_rr * 100.0).round() / 100.0,
+            "estimatedCostPercent": (c.cost_percent * 10_000.0).round() / 10_000.0,
+            "netRiskReward": (c.net_rr * 100.0).round() / 100.0,
             "minNetRiskReward": intent.options.min_net_rr,
             "estimatedMaxLossUsdt": (max_loss * 100.0).round() / 100.0,
-            "requiredTargetPercent": intent.options.min_net_rr * (self.stop + cost) + cost,
-            "stopLossPercent": self.stop,
-            "takeProfitPercent": self.target,
-            "depthFitted": self.depth_fitted.is_some(),
+            "requiredTargetPercent": c.required_target_percent,
+            "stopLossPercent": c.stop_loss_percent,
+            "takeProfitPercent": c.take_profit_percent,
+            "depthFitted": c.depth_fitted.is_some(),
             "breakeven1r": intent.options.breakeven_1r,
+            "calculation": c,
             "warnings": warnings,
         })
     }
@@ -1037,13 +989,16 @@ mod plan_tests {
             strategy_id:crate::desk::ID.into(), strategy_name:"测试".into(), symbol:"BTCUSDT".into(),
             side: Side::Short, notional:100.0,leverage:2, stop_loss_percent:1.25, take_profit_percent:2.25,
             max_hold_seconds:300,note:String::new(),
-            options: EntryOptions {structure:Some(Structure{high:106.0,low:100.0,atr:0.5,follow:false,target_rr:1.8}),
+            options: EntryOptions {structure:Some(Structure{high:106.0,low:100.0,atr:0.5,follow:false,target_rr:1.8,pulse:None}),
                 risk_usdt:1.0,..EntryOptions::default()},
         };
-        let (stop,target,cost,cap)=price_terms(&intent,103.1,103.0).unwrap();
-        assert!((103.0*(1.0+stop/100.0)-106.309).abs()<1e-8);
-        assert!(cost>0.34 && cap<30.0 && target>stop);
-        assert!((cap*(cost+stop)/100.0-1.0).abs()<1e-9);
-        assert!(price_terms(&intent,107.0,107.0).is_err());
+        let model=Model::from(&intent);
+        let levels=[(103.,10.)];
+        let calc=model.quote(Depth {best:103.1,limit:102.,levels:&levels,opposite:None,tick:Some(0.001),account_cap:100.},
+            |budget| Ok(budget/103.1)).unwrap();
+        assert!((calc.stop_loss-106.309).abs()<1e-8);
+        assert!(calc.cost_percent>0.34 && calc.notional<30. && calc.take_profit_percent>calc.stop_loss_percent);
+        assert!((calc.notional*(calc.remaining_cost_percent+calc.stop_loss_percent)/100.-1.).abs()<1e-9);
+        assert!(model.reference(107.).problem.is_some());
     }
 }

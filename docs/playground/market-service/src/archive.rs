@@ -124,16 +124,18 @@ fn ratio_points(rows: &[Value], long: &str, short: &str) -> Vec<(i64, f64)> {
 /// (a session ends on a gap, so「没有爆仓」和「没在接收」分得开).
 async fn liquidations(history: &History, streams: &Streams, mut stop: watch::Receiver<bool>) {
     let mut events = streams.liquidations.subscribe();
+    let mut requested = history.flush_request.subscribe();
     let mut session = streams.liquidations.connected().then(|| history.start_session(now_ms()).ok()).flatten();
     let mut pending = Vec::new();
     let mut flush = tokio::time::interval(FLUSH_EVERY);
     let save = |pending: &mut Vec<Liquidation>, session: Option<i64>| {
-        if history.save_liquidations(pending).is_ok() {
-            pending.clear();
-        }
+        let through = now_ms();
+        if history.save_liquidations(pending).is_err() { return; }
+        pending.clear();
         if let Some(session) = session {
-            let _ = history.touch_session(session, now_ms());
+            if history.touch_session(session, through).is_err() { return; }
         }
+        history.flushed.send_replace(through);
     };
     loop {
         tokio::select! {
@@ -154,6 +156,7 @@ async fn liquidations(history: &History, streams: &Streams, mut stop: watch::Rec
                 }
                 None => break,
             },
+            _ = requested.changed() => save(&mut pending, session),
             _ = flush.tick() => save(&mut pending, session),
             _ = stop.changed() => break,
         }

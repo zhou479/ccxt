@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::env;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -91,7 +92,43 @@ const CLIENTS: usize = 4;
 /// ccxt 对币安 U 本位合约的默认限速：每 50ms 一个请求权重令牌。
 const RATE_LIMIT_MS: i64 = 50;
 
+/// 仅在成交额确认请求完整成功后保存区间，体检只复用从窗口起点开始连续覆盖的部分。
+#[derive(Clone)]
+struct TradeSlice {
+    symbol: String,
+    start: i64,
+    end: i64,
+    trades: Arc<Vec<AggregateTrade>>,
+}
+
+#[derive(Default)]
+struct RecentTrades(VecDeque<TradeSlice>);
+
+impl RecentTrades {
+    fn save(&mut self, symbol: &str, start: i64, end: i64, trades: Vec<AggregateTrade>) {
+        // 每段最多保留最近 30 秒，最多 4000 组，跨分钟时可能分为头尾两段。
+        if trades.len() > 4000 || trades.windows(2).any(|t| t[0].id.checked_add(1) != Some(t[1].id) || t[0].time > t[1].time) {
+            return;
+        }
+        self.0.push_back(TradeSlice { symbol: symbol.into(), start, end, trades: Arc::new(trades) });
+        if self.0.len() > 16 { self.0.pop_front(); }
+    }
+
+    fn prefix(&self, symbol: &str, mut cursor: i64, end: i64) -> Vec<TradeSlice> {
+        let mut result = Vec::new();
+        while cursor < end {
+            let Some(slice) = self.0.iter().filter(|s| s.symbol == symbol && s.start <= cursor && s.end > cursor)
+                .max_by_key(|s| s.end) else { break; };
+            let next = slice.end.min(end);
+            result.push(TradeSlice { start: cursor, end: next, ..slice.clone() });
+            cursor = next;
+        }
+        result
+    }
+}
+
 pub struct Binance {
+    recent: std::sync::Mutex<RecentTrades>,
     /// 每个客户端各自限速，间隔放大 `CLIENTS` 倍，所以合起来的请求速率上限和原来单个客户端一样。
     rest: Vec<Mutex<BinanceusdmCore>>,
     /// 下一次从哪个客户端开始找空闲的，轮流使用，连续请求也会均匀分到各个客户端。
@@ -125,6 +162,7 @@ fn cooldown_ms(error: &ccxt_pro::ExchangeError) -> Option<i64> {
 impl Binance {
     pub fn new() -> Self {
         Self {
+            recent: Default::default(),
             rest: (0..CLIENTS).map(|_| Mutex::new(BinanceusdmCore::new(exchange_config().into_option()))).collect(),
             next: AtomicUsize::new(0),
             cooldown: std::sync::Mutex::new(Cooldown::default()),
@@ -132,7 +170,7 @@ impl Binance {
         }
     }
 
-    /// 取一个客户端：从轮到的那个开始找空闲的，都在忙就排队等轮到的那个。
+    /// 取一个客户端：从轮到的那个开始找空闲的，都在忙则等待最先空闲的一个，避免被慢请求挡住。
     async fn client(&self) -> MutexGuard<'_, BinanceusdmCore> {
         let start = self.next.fetch_add(1, Ordering::Relaxed) % CLIENTS;
         for offset in 0..CLIENTS {
@@ -140,7 +178,8 @@ impl Binance {
                 return client;
             }
         }
-        self.rest[start].lock().await
+        let locks = self.rest.iter().map(|client| Box::pin(client.lock()));
+        futures::future::select_all(locks).await.0
     }
 
     pub async fn get<T: serde::de::DeserializeOwned>(
@@ -152,6 +191,9 @@ impl Binance {
             return Err(UpstreamError::RateLimit);
         }
         let mut rest = self.client().await;
+        if self.cooldown_remaining_ms() > 0 {
+            return Err(UpstreamError::RateLimit);
+        }
         let args = [ExchangeValue::from_json(&query)];
         let response = call_typed(async {
             match endpoint {
@@ -339,13 +381,33 @@ impl Binance {
             return Ok(0.0);
         }
         let mut total = 0.0;
+        let recent_start = start.max(end - 30_000);
+        let mut recent = Vec::new();
         self.visit_trades(symbol, start, end, MAX_TRADE_PAGES, |trade| {
             let (price, quantity) = trade.values()?;
+            if trade.time >= recent_start && recent.len() <= 4000 {
+                recent.push(trade.clone());
+            }
             total += price * quantity;
             total.is_finite().then_some(())
         })
         .await?;
+        if let Ok(mut cache) = self.recent.lock() {
+            cache.save(symbol, recent_start, end, recent);
+        }
         Ok(total)
+    }
+
+    /// 跨分钟的相邻片段按半开区间裁剪。后续由同一个 Window 检查缓存和新成交之间的 ID 连续性。
+    pub(crate) fn cached_prefix(&self, symbol: &str, start: i64, end: i64) -> (i64, Vec<AggregateTrade>) {
+        let slices = self.recent.lock().map(|cache| cache.prefix(symbol, start, end)).unwrap_or_default();
+        let mut cursor = start;
+        let mut trades = Vec::new();
+        for slice in slices {
+            trades.extend(slice.trades.iter().filter(|t| (slice.start..slice.end).contains(&t.time)).cloned());
+            cursor = slice.end;
+        }
+        (cursor, trades)
     }
 
     /// 成交额确认和追单体检共用分页逻辑。页数耗尽时不接受截断的窗口。
@@ -420,7 +482,7 @@ pub fn outbound_proxy() -> Option<String> {
         .find(|value| !value.is_empty())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct AggregateTrade {
     #[serde(rename = "a")]
     pub id: i64,
@@ -519,6 +581,62 @@ mod tests {
         assert!(waiting.is_err(), "all clients are busy");
         drop(busy);
         assert!(tokio::time::timeout(Duration::from_millis(50), binance.client()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn queued_call_uses_the_first_available_client() {
+        let binance = Binance::new();
+        let mut busy = busy_clients(&binance).await;
+        let request = binance.client();
+        tokio::pin!(request);
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(busy.pop());
+        assert!(tokio::time::timeout(Duration::from_millis(100), request).await.is_ok());
+    }
+
+    #[test]
+    fn cached_prefix_never_bridges_a_missing_range_or_another_symbol() {
+        let b = Binance::new();
+        let trade = |id, time| AggregateTrade { id, time, price: json!(1), quantity: json!(1), buyer_is_maker: false };
+        let mut cache = b.recent.lock().unwrap();
+        cache.save("X", 0, 20, vec![trade(1, 2),trade(2, 16)]);
+        cache.save("X", 20, 40, vec![trade(3, 20),trade(4, 39)]);
+        cache.save("Y", 40, 50, vec![trade(5, 42)]);
+        cache.save("X", 50, 60, vec![trade(6, 53)]);
+        cache.save("X", 40, 50, vec![trade(5, 42), trade(7, 45)]);
+        drop(cache);
+        let (end, trades) = b.cached_prefix("X", 15, 60);
+        assert_eq!(end, 40);
+        assert_eq!(trades.iter().map(|t| t.id).collect::<Vec<_>>(), vec![2,3,4]);
+        assert_eq!(b.cached_prefix("X", 15, 39).1.len(), 2);
+        assert_eq!(b.cached_prefix("X", 45, 60).0, 45);
+    }
+
+    #[tokio::test]
+    async fn cached_windows_match_full_flow_and_reject_discontinuous_neighbours() {
+        let now = now_ms();
+        let binance = Binance::new();
+        // 整个窗口由本地片段覆盖，不能借助网络补数据。
+        binance.start_cooldown(30_000, "test");
+        let event = json!({"symbol":"X", "price":102., "previous":100., "time":now-5000});
+        let order = |id:i64| AggregateTrade {
+            id, time: now-33_000+id*1000, price:json!(102),quantity:json!(1),buyer_is_maker:false
+        };
+        for gap in [false, true] {
+            {
+                let mut cache=binance.recent.lock().unwrap();
+                cache.0.clear();
+                cache.save("X",now-33_000,now-18_000,(0..15).map(order).collect());
+                cache.save("X",now-18_000,now,(if gap {16} else {15}..33).map(order).collect());
+            }
+            let e=json!(crate::chase::collect(&binance,&event,now-5000).await);
+            assert!(e["reusedGroups"].as_u64().unwrap()>=29);
+            assert_eq!(e["flow"].is_null(),gap);
+            if !gap {
+                assert_eq!(e["flow"]["groups"],30);
+                assert_eq!(e["flow"]["cvd"][5],3060.);
+            }
+        }
     }
 
     async fn busy_clients(binance: &Binance) -> Vec<MutexGuard<'_, BinanceusdmCore>> {

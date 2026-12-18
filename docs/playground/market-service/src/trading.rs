@@ -13,6 +13,7 @@ mod exchange;
 mod execute;
 mod guard;
 mod overview;
+pub(crate) mod planning;
 mod reconcile;
 mod records;
 mod settings;
@@ -40,8 +41,7 @@ use crate::store::Store;
 use exchange::*;
 use guard::Pause;
 pub use records::*;
-pub(crate) use execute::{net_risk_reward, round_trip_cost_percent};
-pub(crate) use exchange::fill_estimate;
+
 pub use settings::*;
 
 /// 对外暴露单笔已结束交易的净盈亏计算（优先采用交易所事后核账结果），供离线复盘报告复用。
@@ -1002,7 +1002,7 @@ mod tests {
 
     #[test]
     fn net_risk_reward_subtracts_round_trip_fees_and_slippage() {
-        use execute::{net_risk_reward, round_trip_cost_percent};
+        use planning::{net_risk_reward, round_trip_cost_percent};
         // 无滑点：成本 0.10%，止损 2% / 止盈 4% → (4 − 0.1) / (2 + 0.1) ≈ 1.857。
         let cost = round_trip_cost_percent(0.0);
         assert!((cost - 0.10).abs() < 1e-12);

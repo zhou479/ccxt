@@ -34,6 +34,19 @@ fn desk_order(headers: &HeaderMap, body: Result<Json<Value>, JsonRejection>) -> 
     Ok((order, revision))
 }
 
+pub(super) async fn shadow_ledger(
+    State(state): State<Service>,
+    Query(query): Query<crate::shadow::ledger::Filter>,
+) -> Response {
+    let (Some(store), Some(_)) = (state.store, state.desk) else {
+        return no_store(error(StatusCode::FORBIDDEN, "仅本机工作台可查看影子交易。"));
+    };
+    if !query.valid() {
+        return no_store(error(StatusCode::BAD_REQUEST, "请检查影子复盘的筛选范围。"));
+    }
+    store_response(move || store.read_snapshot(|db| query.load(db, now_ms())), "影子记录读取失败。").await
+}
+
 pub(super) async fn desk_status(State(state): State<Service>) -> Response {
     let Some(desk) = state.desk else {
         return no_store(error(StatusCode::FORBIDDEN, "策略页签仅在本地设置模式下可用。"));

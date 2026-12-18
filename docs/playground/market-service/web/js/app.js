@@ -8,7 +8,23 @@ import strategy from "./pages/strategy.js";
 import positions from "./pages/positions.js";
 import settings from "./pages/settings.js";
 
-const PAGES = [spikes, strategy, positions, settings];
+// 调试模式从磁盘读取页面，但资源清单编译在服务中。老进程缺少新模块时其余页签仍可用。
+const shadow = {
+  id: "shadow",
+  mount(root, ctx) {
+    this.ready = import("./pages/shadow.js").then(({ default: page }) => {
+      page.mount(root, ctx);
+      return page;
+    }).catch(() => {
+      ctx.setHtmlIfChanged(root, html`<div class="notice warn">未能加载影子交易页。若刚更新了代码，请重新编译并启动本机工作台，再刷新页面。</div>`);
+    });
+  },
+  async refresh(root, ctx) {
+    const page = await this.ready;
+    if (page && !root.hidden) return page.refresh(root, ctx);
+  },
+};
+const PAGES = [spikes, strategy, shadow, positions, settings];
 /** 全局刷新间隔：只刷新当前页签；页面在后台标签页时不发请求。 */
 const REFRESH_MS = 30_000;
 const HEALTH_MS = 10_000;

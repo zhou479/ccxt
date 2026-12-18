@@ -43,7 +43,7 @@ pub fn write_private_json(path: &Path, data: &impl serde::Serialize) -> Result<(
     saved
 }
 
-pub struct Store(Mutex<Connection>, PathBuf);
+pub struct Store(Mutex<Connection>, PathBuf, tokio::sync::Notify);
 
 pub struct Delivery {
     pub id: String,
@@ -78,7 +78,7 @@ impl Store {
         // 旧的「自动下单观察」（异动后盯 1 小时行情）已经删掉，页面也不用了；留下的表直接删掉。
         db.execute_batch("DROP TABLE IF EXISTS auto_order_strategy_watch; DROP TABLE IF EXISTS auto_order_watch;
             DROP TABLE IF EXISTS auto_order_signal; DROP TABLE IF EXISTS auto_order_request;")?;
-        Ok(Self(Mutex::new(db), path.to_owned()))
+        Ok(Self(Mutex::new(db), path.to_owned(), tokio::sync::Notify::new()))
     }
 
     pub fn trading_account_path(&self) -> PathBuf {
@@ -117,6 +117,18 @@ impl Store {
     /// Local market history cache and archive, kept apart from the monitor database.
     pub fn history_path(&self) -> PathBuf {
         self.1.with_extension("history.sqlite")
+    }
+
+    /// 长区间影子复盘使用独立只读连接，避免和行情写入争用主连接锁。
+    pub(crate) fn read_snapshot<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if self.1 == Path::new(":memory:") {
+            return read(&*self.db()?);
+        }
+        let mut db = Connection::open_with_flags(&self.1, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let tx = db.transaction()?;
+        let result = read(&tx)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     pub(crate) fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -310,7 +322,12 @@ impl Store {
                 nextAttempt=CASE WHEN delivery='queued' AND attempts=0 THEN MIN(nextAttempt,?) ELSE nextAttempt END WHERE id=?",
             params![context.to_string(), now, id],
         )?;
+        self.2.notify_one();
         Ok(())
+    }
+
+    pub(crate) async fn checkup_ready(&self) {
+        self.2.notified().await;
     }
 
     pub fn claim_delivery(&self, now: i64) -> Result<Option<Delivery>> {

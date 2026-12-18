@@ -27,6 +27,15 @@ struct Group {
     win_rate: Option<f64>,
     mean_mfe: Option<f64>,
     mean_mae: Option<f64>,
+    risk_samples: usize,
+    mean_net_r: Option<f64>,
+    breakeven_pairs: usize,
+    breakeven_armed: usize,
+    mean_breakeven_delta: Option<f64>,
+    #[serde(skip)]
+    sum_r: f64,
+    #[serde(skip)]
+    sum_delta: f64,
     #[serde(skip)]
     totals: [f64; 4],
 }
@@ -35,6 +44,17 @@ impl Group {
         self.samples += 1;
         if let (Some(net), Some(mfe), Some(mae)) = (number(&out["net"]), number(&out["mfe"]), number(&out["mae"])) {
             self.completed += 1;
+            if let Some(r) = number(&out["netR"]) {
+                self.risk_samples += 1;
+                self.sum_r += r;
+                self.mean_net_r = Some(round(self.sum_r / self.risk_samples as f64));
+            }
+            if let Some(delta) = number(&out["breakeven"]["delta"]) {
+                self.breakeven_pairs += 1;
+                self.breakeven_armed += usize::from(out["breakeven"]["armedAt"].is_number());
+                self.sum_delta += delta;
+                self.mean_breakeven_delta = Some(round(self.sum_delta / self.breakeven_pairs as f64));
+            }
             self.totals[0] += net;
             self.totals[1] += if net > 0. { 100. } else { 0. };
             self.totals[2] += mfe;
@@ -76,7 +96,13 @@ pub fn build(db: &Connection, since: Option<i64>) -> Result<Summary> {
         let outcome: Value = serde_json::from_str(&row.get::<_, Option<String>>(4)?.unwrap_or_else(|| "null".into()))?;
         let action = s["checkup"]["decision"]["action"].as_str().unwrap_or("skip");
         let decision = &s["checkup"]["decision"];
-        let version = if decision["version"] == "1.1" { "V1.1 " } else { "" };
+        let version = if s["planVersion"] == "1.2" {
+            "V1.2 "
+        } else if decision["version"] == "1.1" {
+            "V1.1 "
+        } else {
+            ""
+        };
         let signal = decision["status"].as_str().unwrap_or(action);
         let filtered = if !version.is_empty() && signal != "pass" && s["checkup"]["baseDecision"]["action"] == "chase" {
             "（基础顺势）"
@@ -127,9 +153,16 @@ pub fn render(out: &mut String, summary: &Summary) {
         let _ = writeln!(out, "{label}");
         let pct = |v: Option<f64>| v.map_or_else(|| "—".into(), |n| format!("{n:.3}%"));
         for (key, g) in groups {
+            let risk = g.mean_net_r.map_or_else(String::new, |v| format!("  平均 {v:.3}R"));
+            let paired = g.mean_breakeven_delta.map_or_else(String::new, |v| {
+                format!(
+                    "  保本激活 {}/{}，配对净收益差 {v:+.3} 个百分点",
+                    g.breakeven_armed, g.breakeven_pairs
+                )
+            });
             let _ = writeln!(
                 out,
-                "  {key}  已结算 {}/{}  净均 {}  胜率 {}  MFE {}  MAE {}",
+                "  {key}  已结算 {}/{}  净均 {}  胜率 {}  MFE {}  MAE {}{risk}{paired}",
                 g.completed,
                 g.samples,
                 pct(g.mean_net),

@@ -373,3 +373,17 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 .check-list li { display: grid; grid-template-columns: 16px 64px minmax(0, 1fr); gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border-subtle); }
 .check-list li.pass > :first-child { color: var(--positive-text); }
 .check-list li.fail > :first-child, .check-list li.fail > :last-child { color: var(--danger-text); }
+
+/* 影子台账沿用工作台配色，展开内容可折行，窄屏只在表格内部滚动。 */
+.shadow-body { display: grid; gap: 14px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.shadow-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 18px;
+  width: min(1230px, 85vw); white-space: normal; overflow-wrap: anywhere; padding: 10px; }
+.shadow-detail p { margin: 6px 0; }
+.shadow-body .stat-label, .shadow-body th { color: var(--text-2); }
+
+@media (max-width: 760px) {
+  .shadow-body .stat:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .shadow-body .shadow-entries :is(th, td):is(:nth-child(2), :nth-child(3), :nth-child(4), :nth-child(5), :nth-child(6), :nth-child(9)) { display: none; }
+  .shadow-body .shadow-entries :is(th, td) { padding: 8px 6px; }
+  .shadow-body .shadow-entries .shadow-detail { width: min(82vw, 600px); }
+}

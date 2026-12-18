@@ -103,6 +103,7 @@ pub fn router(
         .route("/api/dataset/delete", post(dataset_delete))
         .route("/api/monitor/radar", get(radar_status))
         .route("/api/desk", get(desk_status))
+        .route("/api/desk/shadow", get(shadow_ledger))
         .route("/api/desk/config", axum::routing::put(desk_config))
         .route("/api/desk/preview", post(desk_preview))
         .route("/api/desk/order", post(desk_submit))
@@ -350,6 +351,7 @@ mod tests {
             ("/api/markets/background-monitor/preview", Method::POST),
             ("/api/monitor/radar", Method::GET),
             ("/api/desk", Method::GET),
+            ("/api/desk/shadow", Method::GET),
             ("/api/desk/config", Method::PUT),
             ("/api/desk/preview", Method::POST),
             ("/api/desk/order", Method::POST),

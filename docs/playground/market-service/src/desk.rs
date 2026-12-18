@@ -26,7 +26,8 @@ use tokio::sync::watch;
 use crate::now_ms;
 use crate::store::{write_private_json, Store};
 use crate::streams::Streams;
-use crate::trading::{net_risk_reward, EntryOptions, OrderIntent, Side, Structure, Trader};
+use crate::trading::planning::{Calc, Model};
+use crate::trading::{EntryOptions, OrderIntent, Pulse, Side, Structure, Trader};
 
 pub const ID: &str = "spike-manual";
 pub const NAME: &str = "异动手动";
@@ -91,14 +92,14 @@ impl Default for Conditions {
 pub struct OrderParams {
     pub notional: f64,
     pub leverage: u32,
-    /// 手动止损幅度（%）；动态模式缺 ATR / 结构数据时也使用它。
+    /// 手动止损幅度（%），仅关闭动态测算时使用。
     pub stop_loss_percent: f64,
     pub take_profit_percent: f64,
     pub hold_minutes: u64,
     /// 按体检里的 ATR 与脉冲结构高低点，给每个候选单独算止损止盈。
     #[serde(default = "enabled_by_default")]
     pub dynamic_tp_sl: bool,
-    /// 顺势单的目标盈亏比（止盈 = 止损 × 它）。
+    /// 顺势毛目标倍数，实际止盈还受剩余脉冲空间约束。
     #[serde(default = "default_target_rr")]
     pub target_rr: f64,
     /// 以损定量：每笔愿意亏多少 USDT（含预估成本）；0 表示按固定金额下单。算出的金额不超过 `notional`。
@@ -110,7 +111,7 @@ pub struct OrderParams {
     /// 盘口吃不满时自动缩单。
     #[serde(default = "enabled_by_default")]
     pub depth_fit: bool,
-    /// 浮盈 1R 后把止损移到真实保本位。
+    /// 影子复盘额外计算净浮盈 1R 后移至含成本保本价的对照组。
     #[serde(default = "enabled_by_default", rename = "breakeven1r")]
     pub breakeven_1r: bool,
 }
@@ -141,65 +142,30 @@ impl Default for OrderParams {
     }
 }
 
-/// 以损定量时预留的成本（%）：双边 taker 手续费 0.10% + 滑点余量 0.10%。
-const SIZING_COST_PERCENT: f64 = 0.20;
-
-/// 一个候选在某个方向上的止损、止盈和金额测算。
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Calc {
-    pub stop_loss_percent: f64,
-    pub take_profit_percent: f64,
-    pub notional: f64,
-    /// `dynamic`（按 ATR / 结构算）| `manual`（用保存的固定幅度）
-    pub source: &'static str,
-    /// 以损定量时这笔的预估最大亏损（USDT）。
-    pub risk_usdt: Option<f64>,
-    pub note: String,
-    pub price: f64,
-    pub stop_loss: f64,
-    pub take_profit: f64,
-    pub net_rr: f64,
-    pub cost_percent: f64,
-    pub required_target_percent: f64,
-    pub problem: Option<String>,
-}
-
-fn structure(order: &OrderParams, facts: &Value, follow: bool) -> Option<Structure> {
-    let (atr, high, low) = (facts["atrPercent"].as_f64()?, facts["impulseHigh"].as_f64()?, facts["impulseLow"].as_f64()?);
-    (order.dynamic_tp_sl && atr > 0.0 && high > low && low > 0.0).then_some(Structure {
-        high, low, atr, follow, target_rr: if follow {order.target_rr} else {1.8},
-    })
-}
-
-/// 观察阶段以最新价和示例成本试算。执行阶段由同一个结构模型按盘口均价重算。
-pub fn calc(order: &OrderParams, facts: &Value, price: f64, side: Side, follow: bool) -> Calc {
-    calc_with_cost(order, facts, price, side, follow, SIZING_COST_PERCENT)
-}
-
-pub(crate) fn calc_with_cost(order: &OrderParams, facts: &Value, price: f64, side: Side, follow: bool, cost: f64) -> Calc {
-    let model = structure(order, facts, follow);
-    let (stop, target, mut problem) = match model {
-        Some(m) if price > 0.0 => m.distances(price, side, order.leverage),
-        _ => (order.stop_loss_percent, order.take_profit_percent, None),
-    };
-    let note = match model {
-        Some(m) if follow => format!("顺势 · 取 1.8 × ATR（{:.2}%）与到中点 {} 的距离加 0.2% 中较大者，目标 {}R", 1.8*m.atr, fmt((m.high+m.low)/2.0,8), m.target_rr),
-        Some(m) => format!("反手 · 止损放在极值 {} 外，缓冲 {:.2}%，目标 1.8R",fmt(if side == Side::Long { m.low } else { m.high },8),(0.5*m.atr).max(0.3)),
-        None if order.dynamic_tp_sl => "缺少完整 ATR 或结构，按固定幅度试算".into(),
-        None => "使用手动固定幅度".into(),
-    };
-    let sized = if order.risk_usdt > 0.0 { (order.risk_usdt * 100.0 / (stop + cost)).min(order.notional) } else {order.notional};
-    let required = order.min_net_rr * (stop + cost) + cost;
-    if price <= 0.0 { problem = Some("缺少有效参考价。".into()); }
-    let sign = side.sign();
-    Calc {
-        stop_loss_percent: stop, take_profit_percent: target, notional: sized,
-        source: if model.is_some() {"dynamic"} else {"manual"},
-        risk_usdt: Some(sized * (stop + cost) / 100.0), note, price,
-        stop_loss: price * (1.0 - sign * stop / 100.0), take_profit: price * (1.0 + sign * target / 100.0),
-        net_rr: net_risk_reward(stop,target,cost), cost_percent:cost, required_target_percent:required, problem,
+/// 固定本次体检的结构依据，价格和成本留到各个报价时点重算。
+pub(crate) fn model(order: &OrderParams, facts: &Value, side: Side, follow: bool) -> Model {
+    let chase = &facts["chase"];
+    let pulse = (follow && !chase.is_null()).then(|| Pulse {
+        origin: chase["origin"].as_f64().unwrap_or_default(),
+        trigger: chase["trigger"].as_f64().unwrap_or_default(),
+        peak: chase["peak"].as_f64().unwrap_or_default(),
+    });
+    let structure = order.dynamic_tp_sl.then(|| Structure {
+        high: facts["impulseHigh"].as_f64().unwrap_or_default(),
+        low: facts["impulseLow"].as_f64().unwrap_or_default(),
+        atr: facts["atrPercent"].as_f64().unwrap_or_default(),
+        follow, pulse, target_rr: if follow { order.target_rr } else { 1.8 },
+    });
+    Model {
+        side, leverage: order.leverage, notional: order.notional,
+        fixed_stop: order.stop_loss_percent, fixed_target: order.take_profit_percent,
+        options: EntryOptions { structure, risk_usdt: order.risk_usdt, depth_fit: order.depth_fit,
+            min_net_rr: order.min_net_rr, breakeven_1r: order.breakeven_1r },
     }
+}
+
+fn calc(order: &OrderParams, facts: &Value, price: f64, side: Side, follow: bool) -> Calc {
+    model(order, facts, side, follow).reference(price)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -547,7 +513,7 @@ impl Desk {
             max_hold_seconds: order.hold_minutes.saturating_mul(60),
             note: format!("异动 {}% {}s·{}级 后手动{}（参考止损 {}% / 止盈 {}%，{}）", fmt(change, 2), candidate["seconds"], candidate["level"],
                 if follow { "追" } else { "反" }, fmt(plan.stop_loss_percent, 2), fmt(plan.take_profit_percent, 2), if plan.source == "dynamic" { "动态" } else { "固定" }),
-            options: EntryOptions { structure: structure(&order,&candidate["facts"],follow), risk_usdt:order.risk_usdt, depth_fit: order.depth_fit, min_net_rr: order.min_net_rr, breakeven_1r: order.breakeven_1r },
+            options: model(&order, &candidate["facts"], side, follow).options,
         }
     }
 
@@ -758,8 +724,9 @@ mod tests {
         // 高杠杆时止损上限收紧到 70% ÷ 杠杆。
         let tight = calc(&OrderParams { leverage: 50, ..order }, &facts, 105.0, Side::Long, true);
         assert!(tight.stop_loss_percent > 1.4 && tight.problem.is_some());
-        // 缺数据或关掉动态时回到固定幅度。
-        let manual = calc(&order, &json!({}), 105.0, Side::Long, true);
+        // 数据缺失不自动降级。只有显式关闭动态测算才使用固定参数。
+        assert!(calc(&order, &json!({}), 105.0, Side::Long, true).problem.is_some());
+        let manual = calc(&OrderParams { dynamic_tp_sl: false, ..order }, &json!({}), 105.0, Side::Long, true);
         assert_eq!((manual.source, manual.stop_loss_percent, manual.take_profit_percent), ("manual", 2.0, 3.0));
         // 按未取整的结构距离反算，展示精度不能改变风险金额。
         let sized = calc(&OrderParams { risk_usdt: 1.0, notional: 100.0, ..order }, &facts, 105.0, Side::Long, true);

@@ -23,7 +23,7 @@ use crate::radar::Radar;
 const MINUTE: i64 = 60_000;
 /// 爆仓按告警前 5 分钟统计。
 const LIQUIDATION_SPAN: i64 = 5 * MINUTE;
-/// 强平存档每 5 秒写一次库，告警后多等一会儿再读，避免漏掉最后几秒。
+/// 强平按需提前归档，最迟仍只等到原来的窗口。
 const LIQUIDATION_FLUSH_WAIT: i64 = 6_000;
 /// 全市场 5 分钟内同时异动的合约达到该数量，视为大盘/全市场共振冲击。
 const MARKET_CONCURRENT_VETO: usize = 10;
@@ -31,6 +31,7 @@ const MARKET_CONCURRENT_VETO: usize = 10;
 /// 体检用到的原始数字；取不到的为 `None`。
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Facts {
+    pub timing: Value,
     pub chase: Option<crate::chase::Evidence>,
     /// 告警窗口的成交额是平时的几倍。
     pub volume_multiple: Option<f64>,
@@ -104,6 +105,11 @@ pub struct Decision {
     pub reasons: Vec<String>,
 }
 
+async fn timed<T>(future: impl std::future::Future<Output = T>) -> (T, u64) {
+    let start = std::time::Instant::now();
+    (future.await, start.elapsed().as_millis() as u64)
+}
+
 /// 读取告警时的多维指标。`event` 是确认后的告警（含 symbol、time、change、volume）。
 pub async fn gather(
     binance: &Binance,
@@ -113,29 +119,32 @@ pub async fn gather(
 ) -> Facts {
     let symbol = event["symbol"].as_str().unwrap_or_default();
     let time = event["time"].as_i64().unwrap_or_else(now_ms);
-    let (open_interest, premium, btc, ticker, klines, mut chase) = tokio::join!(
-        binance.get::<Vec<Value>>(Endpoint::OpenInterestHistory, json!({"symbol": symbol, "period": "5m", "limit": 24, "endTime": time})),
-        binance.get::<Value>(Endpoint::PremiumIndex, json!({"symbol": symbol})),
-        binance.get::<Vec<Value>>(Endpoint::Klines, json!({"symbol": "BTCUSDT", "interval": "1m", "limit": 5, "endTime": time})),
-        binance.get::<Value>(Endpoint::Ticker, json!({"symbol": symbol})),
-        binance.get::<Vec<Value>>(Endpoint::Klines, json!({"symbol": symbol, "interval": "1m", "limit": 35, "endTime": time})),
-        crate::chase::collect(binance, event, time),
-    );
-    let wait = time + LIQUIDATION_FLUSH_WAIT - now_ms();
-    if wait > 0 {
-        tokio::time::sleep(Duration::from_millis(wait as u64)).await;
-    }
-    let liquidations = match history {
-        Some(history) => {
-            let symbol = symbol.to_owned();
-            tokio::task::spawn_blocking(move || history.liquidations(&symbol, time - LIQUIDATION_SPAN, time))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-        }
-        None => None,
+    let started = now_ms();
+    let liquidation = async {
+        let history = history?;
+        let wait = (time + crate::binance::VOLUME_DELAY_MS - now_ms()).max(0);
+        if wait > 0 { tokio::time::sleep(Duration::from_millis(wait as u64)).await; }
+        let left = (time + LIQUIDATION_FLUSH_WAIT - now_ms()).max(0);
+        history.flush_through(time, Duration::from_millis(left as u64)).await;
+        let symbol = symbol.to_owned();
+        tokio::task::spawn_blocking(move || history.liquidations(&symbol, time - LIQUIDATION_SPAN, time))
+            .await.ok().and_then(Result::ok).flatten()
     };
+    let ((open_interest, oi_ms), (premium, premium_ms), (btc, btc_ms), (ticker, ticker_ms),
+        (klines, bars_ms), (mut chase, flow_ms), (liquidations, liquidation_ms)) = tokio::join!(
+        timed(binance.get::<Vec<Value>>(Endpoint::OpenInterestHistory, json!({"symbol": symbol, "period": "5m", "limit": 24, "endTime": time}))),
+        timed(binance.get::<Value>(Endpoint::PremiumIndex, json!({"symbol": symbol}))),
+        timed(binance.get::<Vec<Value>>(Endpoint::Klines, json!({"symbol": "BTCUSDT", "interval": "1m", "limit": 5, "endTime": time}))),
+        timed(binance.get::<Value>(Endpoint::Ticker, json!({"symbol": symbol}))),
+        timed(binance.get::<Vec<Value>>(Endpoint::Klines, json!({"symbol": symbol, "interval": "1m", "limit": 35, "endTime": time}))),
+        timed(crate::chase::collect(binance, event, time)),
+        timed(liquidation),
+    );
+    let timing = json!({
+        "startLagMs": (started - time).max(0), "gatherMs": (now_ms() - started).max(0),
+        "oiMs":oi_ms, "premiumMs":premium_ms, "btcMs":btc_ms, "tickerMs":ticker_ms,
+        "klinesMs":bars_ms, "flowMs":flow_ms, "liquidationMs":liquidation_ms
+    });
 
     let (open_interest_change, oi_zscore) = open_interest
         .ok()
@@ -158,6 +167,7 @@ pub async fn gather(
     };
 
     Facts {
+        timing,
         chase: Some(chase),
         volume_multiple: number(&event["volume"]["multiple"]),
         window_turnover: number(&event["volume"]["turnover"]),
@@ -667,6 +677,7 @@ pub fn report(facts: &Facts, up: bool) -> Value {
         "plus": count(Tone::Plus),
         "minus": count(Tone::Minus),
         "checkedAt": now_ms(),
+        "timing": facts.timing,
         "facts": {
             "volumeMultiple": facts.volume_multiple,
             "windowTurnover": facts.window_turnover,
@@ -766,6 +777,7 @@ mod tests {
     #[test]
     fn true_breakout_decision_fires_when_volume_oi_and_orderflow_align() {
         let facts = Facts {
+            timing: Value::Null,
             volume_multiple: Some(8.0),
             window_turnover: Some(500_000.0),
             impulse_turnover: Some(2_000_000.0),

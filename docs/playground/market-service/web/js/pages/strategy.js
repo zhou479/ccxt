@@ -37,7 +37,7 @@ const ORDER = [
   ["stopLossPercent", "固定止损", "%"],
   ["takeProfitPercent", "固定止盈", "%"],
   ["holdMinutes", "最长持有", "分钟"],
-  ["targetRr", "顺势目标", "R"],
+  ["targetRr", "顺势毛目标", "R"],
   ["riskUsdt", "风险预算", "USDT"],
   ["minNetRr", "最低净盈亏比", "R"],
 ];
@@ -59,7 +59,8 @@ const skeleton = () => html`
       ${ORDER.map(([key, label, unit]) => html`<label>${label} <input class="mini" data-field="${key}" inputmode="decimal" aria-label="${label}（${unit}）"> ${unit}</label>`)}
       <label><input type="checkbox" data-field="dynamicTpSl"> 动态止盈止损</label>
       <label><input type="checkbox" data-field="depthFit"> 薄盘口缩量</label>
-      <span class="muted">预算填 0 使用固定金额，最低净盈亏比填 0 关闭该项检查。</span>
+      <label><input type="checkbox" data-field="breakeven1r"> 影子对照 · 净 1R 移保本</label>
+      <span class="muted">预算填 0 按金额上限测算，最低净盈亏比填 0 关闭该门槛。保本对照仅用于复盘。</span>
       <button type="submit" class="btn small primary" id="desk-save" hidden>保存</button>
       <button type="button" class="btn small ghost" id="desk-revert" hidden>撤销</button>
       <span id="desk-message" class="muted"></span>
@@ -95,7 +96,7 @@ function readForm() {
     order: {
       ...state.data.config.order,
       dynamicTpSl: value("dynamicTpSl"), targetRr: value("targetRr"), minNetRr: value("minNetRr"),
-      riskUsdt: value("riskUsdt"), depthFit: value("depthFit"),
+      riskUsdt: value("riskUsdt"), depthFit: value("depthFit"), breakeven1r: value("breakeven1r"),
       notional: value("notional"), leverage: Math.trunc(value("leverage")), stopLossPercent: value("stopLossPercent"),
       takeProfitPercent: value("takeProfitPercent"), holdMinutes: Math.trunc(value("holdMinutes")),
     },
@@ -148,11 +149,12 @@ function statusView(candidate, trading) {
 
 function rowView({ group, candidate }, trading) {
   const series = state.data?.shadow?.[group.records[0].id] ?? [];
+  const admitted = series.find((s) => s.chase?.admitted || s.fade?.admitted);
   const verdict = candidate?.decision ?? series.findLast((s) => s.decision)?.decision;
   const invalid = verdict?.side && candidate?.calc?.[verdict.side]?.problem;
   return html`<tr class="alert-tr${state.selected === group.id ? " open" : ""}${candidate ? "" : " dim"}" data-action="select" data-id="${group.id}">
     ${alertCells(group, state.data?.prices)}
-    <td>${candidate?.missed ? "复查缺样" : candidate?.stale ? "等新体检" : invalid ? html`<span class="tag warn" title="${invalid}">结构失效</span>` : verdict?.label ?? "—"}</td><td>${statusView(candidate, trading)}</td>
+    <td>${candidate?.missed ? "复查缺样" : candidate?.stale ? "等新体检" : invalid ? html`<span class="tag warn" title="${invalid}">结构失效</span>` : verdict?.label ?? "—"}</td><td>${statusView(candidate, trading)} ${admitted ? html`<span class="tag sky">影子准入 · ${admitted.slot ? "+" + admitted.slot + "s" : "首检"}</span>` : ""}</td>
   </tr>`;
 }
 
@@ -173,6 +175,7 @@ function listView() {
       <span class="seg">${seg("all", "全部")}${seg("up", "上涨")}${seg("down", "下跌")}</span>
       <label><input type="checkbox" data-action="passed-only" ${state.passedOnly ? "checked" : ""}> 只看符合条件</label>
       <label><input type="checkbox" data-action="plus-only" ${state.plusOnly ? "checked" : ""}> 只看加分多于减分</label>
+      <a class="btn small ghost" href="#shadow">影子交易记录</a>
       <label><input type="checkbox" data-action="shadow-only" ${state.shadowOnly ? "checked" : ""}> 影子复盘（含过期）</label>
       <span class="grow"></span>
       <span class="muted">${conditionsOn()
@@ -195,6 +198,25 @@ function listView() {
   </div>`;
 }
 
+function sizingView(c, book = false) {
+  if (!c?.sizeBasis || c.problem) return "";
+  const limited = c.spacePercent != null && c.desiredTargetPercent > c.spacePercent;
+  return html`
+    ${c.anchor != null ? html`<div class="kv"><span>${c.stage ?? "结构"} · 参考位 / 止损依据</span><strong>${fixed(c.anchor,8)} / ${c.stopBasis}</strong></div>` : ""}
+    ${c.atrFloorPercent != null ? html`<div class="kv"><span>1.8 × ATR / 最小距离</span><strong>${fixed(c.atrFloorPercent,2)}% / 0.8%</strong></div>` : ""}
+    ${c.spacePercent != null ? html`<div class="kv"><span>毛目标 / 剩余空间</span><strong>${fixed(c.desiredTargetPercent,2)}% / ${fixed(c.spacePercent,2)}%</strong></div>
+      <p class="muted">按初始脉冲再延伸一段估算。${limited ? "目标已按剩余空间收窄。" : ""}</p>` : ""}
+    ${c.riskCap != null ? html`<div class="kv"><span>风险预算允许的金额</span><strong>${fixed(c.riskCap,2)} USDT</strong></div>` : ""}
+    ${c.riskUsagePercent != null ? html`<div class="kv"><span>预计使用风险预算</span><strong>${fixed(c.riskUsagePercent,1)}%</strong></div>` : ""}
+    ${c.rrHeadroomPercent != null ? html`<div class="kv"><span>目标比最低要求${c.rrHeadroomPercent < 0 ? "少" : "多"}</span><strong class="${c.rrHeadroomPercent < 0 ? "down" : "up"}">${fixed(Math.abs(c.rrHeadroomPercent),3)} 个百分点</strong></div>` : ""}
+    ${c.breakEvenWinRate != null ? html`<div class="kv"><span>盈亏平衡胜率（仅止盈或止损）</span><strong>${fixed(c.breakEvenWinRate,1)}%</strong></div>` : ""}
+    <div class="kv"><span>仓位受限于</span><strong>${c.sizeBasis}</strong></div>
+    <div class="kv"><span>预计净盈利 / 净亏损</span><strong>${fixed(c.rewardUsdt,3)} / ${fixed(c.riskUsdt,3)} USDT</strong></div>
+    ${book ? html`<p class="muted">均价已含入场滑点。净盈亏另扣 ${fixed(c.remainingCostPercent,3)}% 双边手续费和退出预留。</p>`
+      : html`<div class="kv"><span>估算数量 / 保证金</span><strong>${fixed(c.quantity,8)} / ${fixed(c.margin,3)} USDT</strong></div>`}
+    ${c.activationPercent != null && c.activationPercent < c.takeProfitPercent ? html`<p class="muted">影子对照 · 收盘浮盈达 ${fixed(c.activationPercent,3)}% 后，下一根起按 ${fixed(c.breakevenPrice,8)} 模拟保本。跳空仍可能亏损。</p>` : ""}`;
+}
+
 function planView(plan) {
   return html`<div class="confirm-box">
     <div class="kv"><span>${plan.symbol} ${SIDE[plan.side]} · ${MODE[plan.mode]}</span><strong>${fixed(plan.amount, 6)} 个 ≈ ${fixed(plan.notional, 2)} USDT</strong></div>
@@ -203,7 +225,7 @@ function planView(plan) {
     <div class="kv"><span>保证金 / 账户可用</span><strong>${fixed(plan.margin, 2)} / ${plan.available === null ? "读不到" : fixed(plan.available, 2)} USDT · ${plan.leverage} 倍</strong></div>
     <div class="kv"><span>止损 / 止盈（按预估价算）</span><strong>${fixed(plan.stopLoss, 8)} / ${fixed(plan.takeProfit, 8)}</strong></div>
     <div class="kv"><span>预计往返成本 / 净盈亏比</span><strong>${fixed(plan.estimatedCostPercent, 3)}% / ${fixed(plan.netRiskReward, 2)}R</strong></div>
-    <div class="kv"><span>含成本预计亏损</span><strong>${fixed(plan.estimatedMaxLossUsdt, 3)} USDT</strong></div>
+    ${plan.calculation ? sizingView(plan.calculation, true) : html`<div class="kv"><span>含成本预计亏损</span><strong>${fixed(plan.estimatedMaxLossUsdt, 3)} USDT</strong></div>`}
     <div class="kv"><span>最长持有</span><strong>${plan.maxHoldMinutes} 分钟</strong></div>
     ${(plan.warnings ?? []).map((warning) => html`<div class="notice warn">${warning}</div>`)}
   </div>`;
@@ -222,15 +244,16 @@ function estimateView(candidate, side) {
   if (!c) return "";
   const min = state.data.config.order.minNetRr;
   const below = min > 0 && c.netRr < min;
-  return html`<h3 class="panel-title">${SIDE[side]} · ${c.source === "dynamic" ? "动态" : "固定"}测算</h3>
+  if (c.problem) return html`<h3 class="panel-title">V1.2 · ${SIDE[side]}测算</h3><div class="notice warn">${c.problem}</div>`;
+  return html`<h3 class="panel-title">V1.2 · ${SIDE[side]} · ${c.source === "dynamic" ? "动态" : "固定"}测算</h3>
     <div class="confirm-box">
       <div class="kv"><span>${candidate.referenceTime ? "行情参考价" : "告警价（无新报价）"}</span><strong>${fixed(c.price,8)}</strong></div>
       <div class="kv"><span>止损 · ${fixed(c.stopLossPercent,2)}%</span><strong class="down">${fixed(c.stopLoss,8)}</strong></div>
       <div class="kv"><span>止盈 · ${fixed(c.takeProfitPercent,2)}%</span><strong class="up">${fixed(c.takeProfit,8)}</strong></div>
-      <div class="kv"><span>参考金额 / 预计亏损</span><strong>${fixed(c.notional,2)} / ${fixed(c.riskUsdt,3)} USDT</strong></div>
+      <div class="kv"><span>参考名义金额</span><strong>${fixed(c.notional,2)} USDT</strong></div>
+      ${sizingView(c)}
       <div class="kv"><span>净盈亏比</span><strong class="${below ? "down" : ""}">${fixed(c.netRr,2)}R</strong></div>
       <p class="muted">${c.note}。试算预留 ${fixed(c.costPercent,2)}% 往返成本，实际预检按盘口重算。</p>
-      ${c.problem ? html`<div class="notice warn">${c.problem}</div>` : ""}
       ${below ? html`<div class="notice warn">按此成本，毛止盈需达到 ${fixed(c.requiredTargetPercent,2)}% 才能满足 ${min}R。</div>` : ""}
     </div>`;
 }
@@ -304,7 +327,8 @@ function orderView(candidate) {
 function shadowView(series) {
   if (!series?.length) return "";
   const latest = series.findLast((point) => point.status !== "waiting") ?? series[0];
-  const selected = series.find((point) => state.shadowSlot === point.slot) ?? latest;
+  const admitted = series.find((p) => p.chase?.admitted || p.fade?.admitted);
+  const selected = series.find((point) => state.shadowSlot === point.slot) ?? admitted ?? latest;
   const stage = { waiting: "待采样", missed: "错过采样", pending: "等待结算", done: "已复盘", gap: "行情缺口", invalid: "无法模拟" };
   const label = (slot) => slot === 0 ? "首检" : slot < 60 ? `+${slot}秒` : `+${slot / 60}分`;
   const path = (key) => {
@@ -314,16 +338,19 @@ function shadowView(series) {
     const exit = { stop: "止损", take: "止盈", time: "到期" };
     return html`<div class="kv"><strong>${key === "chase" ? "追" : "反"} · ${SIDE[leg.side]} ${leg.admitted ? "准入" : "对照"}</strong>
         ${out ? html`<strong class="${out.net > 0 ? "up" : "down"}">${exit[out.exit]} · 净 ${percent(out.net, 3)}</strong>` : ""}</div>
-      ${leg.price ? html`<p class="muted">入 ${fixed(leg.price,8)} · 损 ${fixed(leg.stop,8)} · 盈 ${fixed(leg.take,8)} · 净 ${fixed(leg.rr,2)}R</p>` : ""}
+      ${leg.price && (!selected.planVersion || leg.notional > 0) ? html`<p class="muted">入 ${fixed(leg.price,8)} · 损 ${fixed(leg.stop,8)} · 盈 ${fixed(leg.take,8)} · 净 ${fixed(leg.rr,2)}R</p>` : ""}
+      ${leg.notional > 0 ? html`<p class="muted">${leg.sizeBasis} · 金额 ${fixed(leg.notional,2)} USDT · 预计盈 / 亏 ${fixed(leg.reward,3)} / ${fixed(leg.risk,3)} USDT</p>` : ""}
+      ${out?.netR != null ? html`<p>实际回放 · ${fixed(out.netR,2)}R · ${fixed(out.netUsdt,3)} USDT</p>` : ""}
+      ${out?.breakeven ? html`<p class="muted">保本对照 · ${out.breakeven.armedAt == null ? "未激活" : out.breakeven.exit === "breakeven" ? "已触发" : "已激活未触发"} · 净 ${percent(out.breakeven.net,3)} · 相差 ${fixed(out.breakeven.delta,3)} 个百分点</p>` : ""}
       ${leg.reason ? html`<p class="muted">${leg.reason}</p>` : ""}
       ${out ? html`<p class="muted">最大浮盈 ${percent(out.mfe)} · 最大浮亏 ${percent(out.mae)}</p>` : ""}`;
   };
   return html`<h3 class="panel-title">持续跟踪 · 影子复盘</h3>
     <div class="controls">${series.map((point) => html`<button type="button" data-action="shadow-slot" data-slot="${point.slot}"
       class="btn small" aria-pressed="${point.slot === selected.slot}" ${point.status === "waiting" ? "disabled" : ""}>
-      ${point.slot === selected.slot ? "● " : ""}${label(point.slot)} · ${{chase:"追",fade:"反",skip:"看",veto:"拒"}[point.decision?.action] ?? (point.status === "waiting" ? "待" : "缺")}</button>`)}</div>
+      ${point.slot === selected.slot ? "● " : ""}${label(point.slot)}${point.chase?.admitted || point.fade?.admitted ? " ✓准入" : ""} · ${{chase:"追",fade:"反",skip:"看",veto:"拒"}[point.decision?.action] ?? (point.status === "waiting" ? "待" : "缺")}</button>`)}</div>
     <div class="confirm-box">
-      <strong>${label(selected.slot)} · ${stage[selected.status]} ${selected.at ? ago(selected.at) : ""}</strong>
+      <strong>${selected.planVersion ? "V" + selected.planVersion + " · " : ""}${label(selected.slot)} · ${stage[selected.status]} ${selected.at ? ago(selected.at) : ""}</strong>
       ${selected.reason ? html`<div class="notice warn">${selected.reason}</div>` : ""}
       ${selected.decision ? html`<p>${selected.decision.label} · OI ${percent(selected.oi)} · 主动买入 ${selected.buy == null ? "—" : fixed(100 * selected.buy,1)+"%"}</p>
         <p class="muted">${selected.decision.reasons?.[0]}</p>` : ""}

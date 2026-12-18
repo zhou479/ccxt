@@ -129,12 +129,20 @@ pub(super) fn settle(s: &Value, path: &[Bar]) -> std::result::Result<Value, Stri
         let gain = |v: f64| sign * (v / price - 1.) * 100.;
         let (mut mfe, mut mae) = (0_f64, 0_f64);
         let mut gross = 0.;
+        // 单独保存 1R 对照，不覆盖原始出场。旧快照没有激活参数，不补造对照。
+        let activation = number(&plan["activationPercent"]);
+        let mut armed_at = None;
+        let mut protected = None;
         let mut exit = "time";
         let mut until = end;
         for bar in path {
             let open = gain(bar.open);
             let worst = gain(if sign > 0. { bar.low } else { bar.high });
             let best = gain(if sign > 0. { bar.high } else { bar.low });
+            // 只有前一根已收盘确认过的移损才有效。跳空按开盘，开盘已止盈则先止盈。
+            if armed_at.is_some() && protected.is_none() && open < take && worst <= cost {
+                protected = Some((open.min(cost), bar.end));
+            }
             // 同根双触按止损，跳空按开盘。触发分钟只计开盘和退出价，避免把离场后的极值算进持仓。
             let hit = if open <= -stop {
                 Some(("stop", open))
@@ -158,9 +166,24 @@ pub(super) fn settle(s: &Value, path: &[Bar]) -> std::result::Result<Value, Stri
             mfe = mfe.max(best);
             mae = mae.min(worst);
             gross = gain(bar.close);
+            if armed_at.is_none() && activation.is_some_and(|a| gross >= a) {
+                armed_at = Some(bar.end);
+            }
         }
-        result[name] = json!({"exit":exit,"through":until,"gross":round(gross),"net":round(gross-cost),
-            "mfe":round(mfe),"mae":round(mae),"netUsdt":round((gross-cost)*number(&plan["notional"]).ok_or("缺金额")?/100.)});
+        let notional = number(&plan["notional"]).ok_or("缺金额")?;
+        let net = gross - cost;
+        result[name] = json!({"exit":exit,"through":until,"gross":round(gross),"net":round(net),
+            "mfe":round(mfe),"mae":round(mae),"netUsdt":round(net*notional/100.)});
+        if stop + cost > 0. {
+            result[name]["netR"] = json!(round(net / (stop + cost)));
+        }
+        if activation.is_some() {
+            let (alt, end_at) = protected.unwrap_or((gross, until));
+            result[name]["breakeven"] = json!({
+                "armedAt":armed_at, "through":end_at, "exit":if protected.is_some() {"breakeven"} else {exit},
+                "net":round(alt-cost), "netUsdt":round((alt-cost)*notional/100.), "delta":round(alt-gross)
+            });
+        }
     }
     Ok(result)
 }

@@ -79,6 +79,9 @@ pub struct Liquidation {
 }
 
 pub struct History {
+    // 体检按需请求强平归档，合并同时到达的请求；常规归档频率不变。
+    pub(crate) flush_request: tokio::sync::watch::Sender<()>,
+    pub(crate) flushed: tokio::sync::watch::Sender<i64>,
     db: Mutex<Connection>,
     /// 统计数字要数上千万行，页面又会频繁刷新，所以缓存一段时间。
     status: Mutex<Option<(std::time::Instant, Value)>>,
@@ -143,7 +146,10 @@ impl History {
             ) WITHOUT ROWID;",
         )?;
         let path = (path != Path::new(":memory:")).then(|| path.to_path_buf());
-        Ok(Self { db: Mutex::new(db), status: Mutex::new(None), refreshing: std::sync::atomic::AtomicBool::new(false), path })
+        Ok(Self {
+            flush_request: tokio::sync::watch::channel(()).0,
+            flushed: tokio::sync::watch::channel(0).0,
+            db: Mutex::new(db), status: Mutex::new(None), refreshing: std::sync::atomic::AtomicBool::new(false), path })
     }
 
     #[cfg(test)]
@@ -360,6 +366,13 @@ impl History {
         Ok(())
     }
 
+    /// 成功落库的水位必须覆盖整个窗口。无归档任务时直接按数据库已有的覆盖范围判断。
+    pub(crate) async fn flush_through(&self, at: i64, timeout: std::time::Duration) {
+        let mut saved = self.flushed.subscribe();
+        if *saved.borrow() >= at || self.flush_request.send(()).is_err() { return; }
+        let _ = tokio::time::timeout(timeout, saved.wait_for(|t| *t >= at)).await;
+    }
+
     /// Liquidated value (USDT) in `[start, end)` closing shorts (BUY) and closing longs (SELL),
     /// or `None` when the stream was not connected for the whole range.
     pub fn liquidations(&self, symbol: &str, start: i64, end: i64) -> Result<Option<(f64, f64)>> {
@@ -512,6 +525,22 @@ pub fn missing(coverage: Option<(i64, i64)>, start: i64, end: i64) -> Vec<(i64, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn flush_waits_for_the_requested_watermark_and_requires_session_coverage() {
+        let h = History::open_memory().unwrap();
+        let mut worker = h.flush_request.subscribe();
+        let wait = h.flush_through(1000, std::time::Duration::from_secs(1));
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        assert!(worker.has_changed().unwrap());
+        worker.borrow_and_update();
+        h.flushed.send_replace(999);
+        assert!(futures::poll!(&mut wait).is_pending());
+        h.flushed.send_replace(1000);
+        assert!(futures::poll!(&mut wait).is_ready());
+        assert!(h.liquidations("X", 0, 1000).unwrap().is_none());
+    }
 
     #[test]
     fn missing_ranges_extend_the_downloaded_interval() {
